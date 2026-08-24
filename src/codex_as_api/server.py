@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import hmac
+import html
 import json
+import logging
 import os
+import pathlib
+import threading
 import time
 import uuid
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Any, cast
 
 from .auth import (
@@ -13,8 +21,9 @@ from .auth import (
     ChatGPTOAuthInvalidRequestError,
     ChatGPTOAuthMissingError,
     ChatGPTOAuthUpstreamError,
-    is_auth_locally_available,
+    resolve_auth_paths,
 )
+from .auth_pool import AuthPool
 from .codex_config import load_codex_config
 from .messages import Message, MessageRole, ToolSchema
 from .model_capabilities import capability_for_model, load_model_capabilities
@@ -40,22 +49,67 @@ PORT = _env_int("CODEX_AS_API_PORT", 18080)
 CODEX_CONFIG = load_codex_config()
 MODEL = _env_str("CODEX_AS_API_MODEL", CODEX_CONFIG.model or "gpt-5.5")
 AUTH_PATH = os.getenv("CODEX_AS_API_AUTH_PATH")
-DEFAULT_CONTEXT_WINDOW = 200_000
+REFRESH_ALL_INTERVAL_ENV = "CODEX_AS_API_REFRESH_ALL_INTERVAL"
+DEFAULT_REFRESH_ALL_INTERVAL = 240
 CLAUDE_CODE_SESSION_HEADER = "x-claude-code-session-id"
 _CLAUDE_CACHE_KEY_NAMESPACE = "codex-as-api:claude-code-session:"
 _ANTHROPIC_CACHE_CONTROL_TTLS = frozenset({"5m", "1h"})
+DEFAULT_CONTEXT_WINDOW = 200_000
 
 _provider: ChatGPTOAuthProvider | None = None
+_auth_pool: AuthPool | None = None
+_refresh_thread: threading.Thread | None = None
+_refresh_stop = threading.Event()
+_logger = logging.getLogger("codex_as_api")
+
+
+def _get_auth_pool() -> AuthPool:
+    global _auth_pool
+    if _auth_pool is None:
+        paths = resolve_auth_paths()
+        _auth_pool = AuthPool(paths)
+    return _auth_pool
 
 
 def _get_provider() -> ChatGPTOAuthProvider:
     global _provider
     if _provider is None:
+        paths = resolve_auth_paths()
+        pool = _get_auth_pool()
         _provider = ChatGPTOAuthProvider(
             model=MODEL,
             auth_json_path=AUTH_PATH,
+            auth_json_paths=[str(path) for path in paths],
+            auth_pool=pool if len(paths) > 1 else None,
         )
     return _provider
+
+
+def _start_background_refresh(interval: int) -> None:
+    global _refresh_thread
+    if interval <= 0 or _refresh_thread is not None:
+        return
+
+    pool = _get_auth_pool()
+
+    def _loop() -> None:
+        while not _refresh_stop.wait(interval):
+            results = pool.refresh_all()
+            refreshed = sum(1 for _, ok, _ in results if ok)
+            _logger.info("refreshed %d/%d accounts", refreshed, len(results))
+
+    _refresh_thread = threading.Thread(target=_loop, name="codex-as-api-refresh", daemon=True)
+    _refresh_thread.start()
+
+
+def _stop_background_refresh() -> None:
+    global _refresh_thread
+    _refresh_stop.set()
+    thread = _refresh_thread
+    _refresh_thread = None
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=2)
+    _refresh_stop.clear()
 
 
 def _is_context_window_error(exc: BaseException | str) -> bool:
@@ -211,7 +265,7 @@ def _error_type(exc: BaseException) -> str:
 # FastAPI is an optional dependency; fail gracefully if missing.
 try:
     from fastapi import FastAPI, Request
-    from fastapi.responses import JSONResponse, StreamingResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
     from pydantic import BaseModel
 
     app = FastAPI(
@@ -219,6 +273,91 @@ try:
         description="Local OpenAI-compatible API server backed by ChatGPT/Codex OAuth.",
         version="0.6.5",
     )
+
+    @app.on_event("startup")
+    async def _startup_background_refresh() -> None:
+        interval = _env_int(REFRESH_ALL_INTERVAL_ENV, DEFAULT_REFRESH_ALL_INTERVAL)
+        _start_background_refresh(interval)
+
+    @app.on_event("shutdown")
+    async def _shutdown_background_refresh() -> None:
+        _stop_background_refresh()
+
+    # Inbound shared-secret auth (optional):
+    # CODEX_AS_API_API_KEY — shared secret; empty/unset disables auth
+    # CODEX_AS_API_API_KEY_HEADER — custom header name (default X-Api-Key)
+    _INBOUND_API_KEY_ENV = "CODEX_AS_API_API_KEY"
+    _INBOUND_API_KEY_HEADER_ENV = "CODEX_AS_API_API_KEY_HEADER"
+    _DEFAULT_INBOUND_API_KEY_HEADER = "X-Api-Key"
+    _WWW_AUTHENTICATE_BEARER = "Bearer"
+    _WWW_AUTHENTICATE_BASIC = 'Basic realm="codex-as-api"'
+
+    def _basic_auth_password_matches(credentials_b64: str, secret_bytes: bytes) -> bool:
+        try:
+            decoded = base64.b64decode(credentials_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return False
+        try:
+            user_pass = decoded.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        _username, separator, password = user_pass.partition(":")
+        if not separator:
+            return False
+        return hmac.compare_digest(password.encode("utf-8"), secret_bytes)
+
+    def _unauthorized_response() -> JSONResponse:
+        response = JSONResponse(
+            status_code=401,
+            content={"error": {"message": "Unauthorized", "type": "authentication_error"}},
+        )
+        response.headers.append("WWW-Authenticate", _WWW_AUTHENTICATE_BEARER)
+        response.headers.append("WWW-Authenticate", _WWW_AUTHENTICATE_BASIC)
+        return response
+
+    @app.middleware("http")
+    async def _inbound_api_key_auth(request: Request, call_next):
+        configured_secret = os.getenv(_INBOUND_API_KEY_ENV)
+        if configured_secret is None or not configured_secret.strip():
+            return await call_next(request)
+
+        secret = configured_secret.strip()
+        secret_bytes = secret.encode("utf-8")
+        api_key_header = _env_str(_INBOUND_API_KEY_HEADER_ENV, _DEFAULT_INBOUND_API_KEY_HEADER)
+
+        authorization = request.headers.get("authorization")
+        if authorization is not None:
+            scheme, _, credentials = authorization.partition(" ")
+            scheme_lower = scheme.lower()
+            if scheme_lower == "bearer" and credentials and hmac.compare_digest(
+                credentials.encode("utf-8"), secret_bytes
+            ):
+                return await call_next(request)
+            if scheme_lower == "basic" and credentials and _basic_auth_password_matches(
+                credentials.strip(), secret_bytes
+            ):
+                return await call_next(request)
+
+        header_value = request.headers.get(api_key_header)
+        if header_value is not None and hmac.compare_digest(header_value.encode("utf-8"), secret_bytes):
+            return await call_next(request)
+
+        path = request.scope.get("path", "")
+        if path.startswith("/"):
+            first_segment, separator, rest = path[1:].partition("/")
+            if (
+                first_segment
+                and first_segment != "v1"
+                and hmac.compare_digest(first_segment.encode("utf-8"), secret_bytes)
+            ):
+                new_path = f"/{rest}" if separator else "/"
+                request.scope["path"] = new_path
+                raw_path = request.scope.get("raw_path")
+                if raw_path is not None:
+                    request.scope["raw_path"] = new_path.encode("utf-8")
+                return await call_next(request)
+
+        return _unauthorized_response()
 
     @app.exception_handler(ChatGPTOAuthError)
     async def _chatgpt_oauth_error_handler(_request: Request, exc: ChatGPTOAuthError) -> JSONResponse:
@@ -295,13 +434,18 @@ try:
             role = _map_role(msg.role)
             content, content_parts = _normalize_content(role, msg.content, model=model)
             tool_calls = _parse_tool_calls(msg.tool_calls) if msg.tool_calls else ()
+            tool_call_id = msg.tool_call_id
+            name = msg.name
+            if role is MessageRole.TOOL:
+                tool_call_id = msg.tool_call_id or msg.name or "tool-call"
+                name = msg.name or msg.tool_call_id or "tool"
             result.append(
                 Message(
                     role=role,
                     content=content,
                     tool_calls=tool_calls,
-                    tool_call_id=msg.tool_call_id,
-                    name=msg.name,
+                    tool_call_id=tool_call_id,
+                    name=name,
                     content_parts=content_parts,
                 )
             )
@@ -632,17 +776,188 @@ try:
     # Endpoints
     # ------------------------------------------------------------------
 
-    @app.get("/health")
-    async def health() -> dict[str, Any]:
+    def _pool_status_data() -> dict[str, Any]:
+        pool = _get_auth_pool()
         return {
-            "status": "ok",
-            "auth_available": is_auth_locally_available(AUTH_PATH),
+            "auth_available": pool.any_available(),
+            "auth_accounts": pool.snapshot(),
             "model": MODEL,
             "codex_config_path": CODEX_CONFIG.config_path,
             "context_window": _context_window(),
             "auto_compact_token_limit": _auto_compact_token_limit(),
             "reasoning_effort": _configured_reasoning_effort(),
         }
+
+    def _account_display_name(path_value: object, index: int) -> str:
+        if isinstance(path_value, str) and path_value:
+            stem = pathlib.Path(path_value).stem
+            if stem and stem not in {".", ".."}:
+                return stem
+        return f"account-{index + 1}"
+
+    def _render_status_html(data: dict[str, Any]) -> str:
+        overall = "ok" if data["auth_available"] else "degraded"
+        generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        model = html.escape(str(data["model"]))
+        reasoning = data["reasoning_effort"]
+        reasoning_display = html.escape(str(reasoning)) if reasoning is not None else "—"
+        context_window = html.escape(f"{data['context_window']:,}")
+        auth_available = "yes" if data["auth_available"] else "no"
+        status_class = "ok" if overall == "ok" else "degraded"
+
+        account_rows: list[str] = []
+        for index, account in enumerate(data["auth_accounts"]):
+            if not isinstance(account, dict):
+                continue
+            name = html.escape(_account_display_name(account.get("path"), index))
+            available = account.get("available")
+            cooling = account.get("cooling_down")
+            if available and not cooling:
+                state = "available"
+                state_class = "ok"
+            elif cooling:
+                state = "cooling_down"
+                state_class = "warn"
+            else:
+                state = "unavailable"
+                state_class = "bad"
+            account_rows.append(
+                f'<tr><td>{name}</td><td class="{state_class}">{html.escape(state)}</td></tr>'
+            )
+        accounts_table = (
+            "<table><thead><tr><th>Account</th><th>State</th></tr></thead>"
+            f"<tbody>{''.join(account_rows)}</tbody></table>"
+            if account_rows
+            else "<p>No auth accounts configured.</p>"
+        )
+
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>codex-as-api status</title>
+<style>
+  :root {{
+    color-scheme: light dark;
+    --bg: #0f1419;
+    --card: #1a2332;
+    --text: #e7ecf3;
+    --muted: #9aa8bc;
+    --ok: #3dd68c;
+    --warn: #f5c451;
+    --bad: #ff6b6b;
+    --accent: #6cb6ff;
+  }}
+  @media (prefers-color-scheme: light) {{
+    :root {{
+      --bg: #f4f7fb;
+      --card: #ffffff;
+      --text: #1b2430;
+      --muted: #5c6b7a;
+    }}
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 1.25rem;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 1.125rem;
+    line-height: 1.5;
+    background: var(--bg);
+    color: var(--text);
+  }}
+  h1 {{
+    margin: 0 0 0.5rem;
+    font-size: 1.75rem;
+    font-weight: 700;
+  }}
+  .subtitle {{
+    margin: 0 0 1.25rem;
+    color: var(--muted);
+    font-size: 1rem;
+  }}
+  .card {{
+    background: var(--card);
+    border-radius: 12px;
+    padding: 1rem 1.25rem;
+    margin-bottom: 1rem;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.12);
+  }}
+  .status-badge {{
+    display: inline-block;
+    padding: 0.35rem 0.85rem;
+    border-radius: 999px;
+    font-weight: 700;
+    font-size: 1.25rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }}
+  .status-badge.ok {{ background: rgba(61, 214, 140, 0.18); color: var(--ok); }}
+  .status-badge.degraded {{ background: rgba(245, 196, 81, 0.18); color: var(--warn); }}
+  dl {{
+    margin: 0;
+    display: grid;
+    grid-template-columns: minmax(8rem, 40%) 1fr;
+    gap: 0.65rem 1rem;
+  }}
+  dt {{
+    margin: 0;
+    color: var(--muted);
+    font-weight: 600;
+  }}
+  dd {{ margin: 0; font-weight: 500; }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 1.05rem;
+  }}
+  th, td {{
+    padding: 0.65rem 0.25rem;
+    text-align: left;
+    border-bottom: 1px solid rgba(127, 127, 127, 0.25);
+  }}
+  th {{ color: var(--muted); font-size: 0.95rem; }}
+  td.ok {{ color: var(--ok); font-weight: 700; }}
+  td.warn {{ color: var(--warn); font-weight: 700; }}
+  td.bad {{ color: var(--bad); font-weight: 700; }}
+  footer {{
+    margin-top: 1.25rem;
+    color: var(--muted);
+    font-size: 0.95rem;
+  }}
+</style>
+</head>
+<body>
+  <h1>codex-as-api</h1>
+  <p class="subtitle">Proxy health dashboard</p>
+  <div class="card">
+    <p><span class="status-badge {status_class}">{html.escape(overall)}</span></p>
+  </div>
+  <div class="card">
+    <dl>
+      <dt>Model</dt><dd>{model}</dd>
+      <dt>Reasoning effort</dt><dd>{reasoning_display}</dd>
+      <dt>Context window</dt><dd>{context_window}</dd>
+      <dt>Auth available</dt><dd>{html.escape(auth_available)}</dd>
+    </dl>
+  </div>
+  <div class="card">
+    <h2 style="margin:0 0 0.75rem;font-size:1.25rem;">Auth accounts</h2>
+    {accounts_table}
+  </div>
+  <footer>Generated {html.escape(generated_at)}</footer>
+</body>
+</html>"""
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {"status": "ok", **_pool_status_data()}
+
+    @app.get("/status", response_class=HTMLResponse)
+    async def status_page() -> HTMLResponse:
+        data = _pool_status_data()
+        return HTMLResponse(content=_render_status_html(data), media_type="text/html; charset=utf-8")
 
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(

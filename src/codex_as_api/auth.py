@@ -15,6 +15,8 @@ from typing import Any
 CHATGPT_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 DEFAULT_AUTH_PATH = "~/.codex/auth.json"
 DEFAULT_REFRESH_URL = "https://auth.openai.com/oauth/token"
+AUTH_PATHS_ENV = "CODEX_AS_API_AUTH_PATHS"
+AUTH_PATH_ENV = "CODEX_AS_API_AUTH_PATH"
 REFRESH_URL_OVERRIDE_ENV = "CODEX_REFRESH_TOKEN_URL_OVERRIDE"
 REFRESH_WINDOW = _dt.timedelta(minutes=5)
 
@@ -81,6 +83,64 @@ def resolve_auth_path(raw: str | None = None) -> pathlib.Path:
     if value and raw is None:
         return pathlib.Path(value).expanduser() / "auth.json"
     return pathlib.Path(raw or DEFAULT_AUTH_PATH).expanduser()
+
+
+def _looks_like_windows_path(segment: str) -> bool:
+    return len(segment) >= 3 and segment[1] == ":" and segment[2] in ("\\", "/")
+
+
+def _split_auth_path_segment(segment: str) -> list[str]:
+    if _looks_like_windows_path(segment):
+        return [segment]
+    if ":" in segment:
+        return [part.strip() for part in segment.split(":") if part.strip()]
+    return [segment]
+
+
+def _parse_auth_paths_raw(raw: str) -> list[str]:
+    segments: list[str] = []
+    for part in raw.split(","):
+        trimmed = part.strip()
+        if not trimmed:
+            continue
+        segments.extend(_split_auth_path_segment(trimmed))
+    return segments
+
+
+def resolve_auth_paths(raw: str | None = None) -> list[pathlib.Path]:
+    if raw is None:
+        raw = os.getenv(AUTH_PATHS_ENV) or os.getenv(AUTH_PATH_ENV) or ""
+    trimmed = raw.strip()
+    if not trimmed:
+        return [resolve_auth_path(None)]
+
+    seen: set[str] = set()
+    paths: list[pathlib.Path] = []
+    for segment in _parse_auth_paths_raw(trimmed):
+        expanded = pathlib.Path(segment).expanduser()
+        key = str(expanded)
+        if key in seen:
+            continue
+        seen.add(key)
+        paths.append(expanded)
+    if not paths:
+        return [resolve_auth_path(None)]
+    return paths
+
+
+def refresh_all(
+    paths: list[pathlib.Path] | None = None,
+) -> list[tuple[pathlib.Path, bool, str | None]]:
+    target_paths = resolve_auth_paths() if paths is None else paths
+    results: list[tuple[pathlib.Path, bool, str | None]] = []
+    for path in target_paths:
+        try:
+            token_for_request(path)
+        except ChatGPTOAuthError as exc:
+            results.append((path, False, str(exc)))
+        else:
+            results.append((path, True, None))
+    return results
 
 
 def _jwt_claims(jwt: str) -> dict[str, Any]:
