@@ -43,6 +43,7 @@ from .model_capabilities import (
     strip_image_detail_fields,
     use_responses_lite,
 )
+from .observability import METRICS
 from .protocol import (
     reasoning_from_response_items,
     response_failure_message,
@@ -972,9 +973,11 @@ class ChatGPTOAuthProvider:
                 conversation_key = cache_key.strip()
         if auth_path is None:
             auth_path = self._select_auth_path(conversation_key)
+        initial_auth_path = auth_path
+        tried_paths: set[pathlib.Path | str] = set()
         last_exc: BaseException | None = None
-        path_attempts = 2 if self._auth_pool is not None else 1
-        for path_attempt in range(path_attempts):
+        while auth_path is not None:
+            tried_paths.add(auth_path)
             token_values: tuple[str | None, ...] = (None,)
             for attempt in range(2):
                 token = token_for_request(auth_path)
@@ -991,49 +994,71 @@ class ChatGPTOAuthProvider:
                     method="POST",
                 )
                 try:
+                    METRICS.record_upstream_attempt()
                     if stream:
                         response = urllib.request.urlopen(req, timeout=self.timeout)
                         result = self._read_sse_response(response)
                     else:
                         with urllib.request.urlopen(req, timeout=self.timeout) as response:
                             result = bytes(response.read())
+                    METRICS.record_upstream_success()
                     if self._auth_pool is not None:
                         self._auth_pool.mark_success(auth_path)
                         if conversation_key is not None:
                             self._auth_pool.repin(conversation_key, auth_path)
+                            if auth_path != initial_auth_path:
+                                METRICS.record_repin()
                     return result
                 except urllib.error.HTTPError as exc:
                     body = exc.read().decode("utf-8", "replace")
                     redacted = redact_text(body, *token_values)
                     if exc.code == 401 and attempt == 0:
-                        refresh_after_unauthorized(token)
-                        continue
+                        METRICS.record_upstream_error("unauthorized")
+                        try:
+                            refresh_after_unauthorized(token)
+                        except Exception:
+                            METRICS.record_refresh(success=False)
+                        else:
+                            METRICS.record_refresh(success=True)
+                            continue
                     last_exc = ChatGPTOAuthUpstreamError(
                         exc.code,
                         f"ChatGPT OAuth request failed: HTTP {exc.code}: {redacted}",
                     )
-                    if exc.code == 401 and self._auth_pool is not None:
-                        self._auth_pool.mark_failure(auth_path, last_exc)
-                    if (
-                        exc.code in (429, 529)
-                        and path_attempt == 0
-                        and self._auth_pool is not None
-                    ):
+                    if exc.code == 401:
+                        if attempt != 0:
+                            METRICS.record_upstream_error("unauthorized")
+                        if self._auth_pool is not None:
+                            self._auth_pool.mark_failure(auth_path, last_exc)
+                        break
+                    if exc.code in (429, 529):
+                        METRICS.record_upstream_error("rate_limited")
+                        if self._auth_pool is None:
+                            raise last_exc from exc
                         self._auth_pool.mark_rate_limited(auth_path, last_exc)
                         _logger.warning(
                             "auth account rate limited status=%d",
                             exc.code,
                         )
-                        failover_path = self._auth_pool.pick()
-                        auth_path = str(failover_path)
-                        self._refresh_payload_metadata_for_auth_path(payload, auth_path)
                         break
+                    METRICS.record_upstream_error("http")
                     raise last_exc from exc
                 except Exception as exc:  # noqa: BLE001
+                    METRICS.record_upstream_error("network")
                     last_exc = ChatGPTOAuthError(
                         f"ChatGPT OAuth request failed: {redact_text(str(exc), *token_values)}"
                     )
                     raise last_exc from exc
+            if self._auth_pool is None:
+                if last_exc is not None:
+                    raise last_exc
+                break
+            failover_path = self._auth_pool.next_available(tried_paths)
+            if failover_path is None:
+                break
+            auth_path = str(failover_path)
+            METRICS.record_failover()
+            self._refresh_payload_metadata_for_auth_path(payload, auth_path)
         if last_exc is None:
             raise ChatGPTOAuthError("ChatGPT OAuth request failed without a response")
         raise last_exc

@@ -264,7 +264,27 @@ def test_auth_pool_snapshot_uses_resolved_paths(auth_json_factory):
     path = auth_json_factory(account_id="acc-snap")
     pool = AuthPool([path])
     snapshot = pool.snapshot()
-    assert snapshot == [{"id": "account-1", "available": True, "cooling_down": False}]
+    assert snapshot == [
+        {
+            "id": "account-1",
+            "available": True,
+            "cooling_down": False,
+            "cooldown_remaining_seconds": 0.0,
+            "last_error_class": None,
+            "last_error_status": None,
+        }
+    ]
+
+
+def test_auth_pool_snapshot_exports_error_class_without_message(auth_json_factory):
+    path = auth_json_factory(account_id="acc-err")
+    pool = AuthPool([path])
+    pool.mark_failure(path, ChatGPTOAuthUpstreamError(401, f"token leaked {path}"))
+    entry = pool.snapshot()[0]
+    assert entry["last_error_class"] == "unauthorized"
+    assert entry["last_error_status"] == 401
+    assert "token leaked" not in str(entry)
+    assert str(path) not in str(entry)
 
 
 def test_background_refresh_interval_zero_does_not_require_thread(monkeypatch):
@@ -303,7 +323,9 @@ def test_background_refresh_starts_daemon_thread(monkeypatch, auth_json_factory)
         server_mod._stop_background_refresh()
 
 
-def test_health_reports_auth_accounts(auth_json_factory, monkeypatch, tmp_path, make_jwt):
+def test_metrics_reports_synthetic_auth_accounts_without_paths(
+    auth_json_factory, monkeypatch, tmp_path, make_jwt
+):
     from fastapi.testclient import TestClient
 
     import codex_as_api.server as server_mod
@@ -324,17 +346,15 @@ def test_health_reports_auth_accounts(auth_json_factory, monkeypatch, tmp_path, 
     )
     pool = AuthPool([first, second])
     monkeypatch.setattr(server_mod, "_auth_pool", pool)
+    server_mod._reset_health_cache()
 
     with TestClient(server_mod.app, raise_server_exceptions=False) as test_client:
-        response = test_client.get("/health")
+        response = test_client.get("/metrics")
     assert response.status_code == 200
-    body = response.json()
-    assert body["auth_available"] is True
-    assert len(body["auth_accounts"]) == 2
-    assert [account["id"] for account in body["auth_accounts"]] == ["account-1", "account-2"]
-    assert all("available" in account for account in body["auth_accounts"])
-    assert all("cooling_down" in account for account in body["auth_accounts"])
-    assert all("access_token" not in str(account) for account in body["auth_accounts"])
+    assert "codex_as_api_accounts_configured 2" in response.text
+    assert 'account="account-1"' in response.text
+    assert 'account="account-2"' in response.text
+    assert "access_token" not in response.text
     assert str(first.resolve()) not in response.text
     assert str(second.resolve()) not in response.text
 
@@ -814,6 +834,225 @@ def test_provider_sse_401_refreshes_before_retry(auth_json_factory, monkeypatch)
     assert list(provider._request_sse("/responses", {})) == []  # noqa: SLF001
     assert calls == 2
     assert refreshes == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_provider_401_refresh_then_failover_repins(
+    make_jwt, tmp_path, monkeypatch, stream
+):
+    from codex_as_api.observability import METRICS
+    from codex_as_api.provider import ChatGPTOAuthProvider
+
+    METRICS.reset()
+    first, second = _write_pool_auth(make_jwt, tmp_path, ["acc-a", "acc-b"])
+    pool = AuthPool([first, second])
+    monkeypatch.setattr("codex_as_api.auth_pool.random.choice", lambda items: items[0])
+    provider = ChatGPTOAuthProvider(
+        auth_json_paths=[str(first), str(second)],
+        auth_pool=pool,
+    )
+    opened_accounts: list[str] = []
+    refreshes: list[str] = []
+
+    class Response:
+        def __init__(self, body: bytes):
+            self._body = io.BytesIO(body)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def close(self):
+            return None
+
+        def read(self):
+            return self._body.read()
+
+        def readline(self):
+            return self._body.readline()
+
+    def fake_urlopen(request, timeout=None):
+        del timeout
+        account = request.headers["Chatgpt-account-id"]
+        opened_accounts.append(account)
+        if account == "acc-a":
+            raise urllib.error.HTTPError(
+                request.full_url,
+                401,
+                "unauthorized",
+                {},
+                io.BytesIO(b"expired"),
+            )
+        body = (
+            b'data: {"type":"response.completed","response":{"id":"resp-ok"}}\n\n'
+            if stream
+            else b'{"output":[]}'
+        )
+        return Response(body)
+
+    def fake_refresh(token):
+        refreshes.append(token.account_id)
+        return token
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("codex_as_api.provider.refresh_after_unauthorized", fake_refresh)
+    pool.repin("conversation-401", first)
+    payload = {
+        "prompt_cache_key": "conversation-401",
+        "__codex_request_auth_context__": {
+            "auth_path": str(first),
+            "conversation_key": "conversation-401",
+        },
+    }
+
+    if stream:
+        result = list(provider._request_sse("/responses", payload))  # noqa: SLF001
+        assert result[-1]["type"] == "response.completed"
+    else:
+        assert provider._request_json("/responses/compact", payload) == b'{"output":[]}'  # noqa: SLF001
+
+    assert opened_accounts == ["acc-a", "acc-a", "acc-b"]
+    assert refreshes == ["acc-a"]
+    assert pool.pick("conversation-401") == second
+    metrics = METRICS.render(
+        model="gpt-5.5",
+        reasoning_effort=None,
+        context_window=200_000,
+        auto_compact_token_limit=160_000,
+        accounts=pool.snapshot(),
+        pin_count=pool.pin_count(),
+        pin_ttl_seconds=pool.pin_ttl_seconds(),
+    )
+    assert "codex_as_api_upstream_attempts_total 3" in metrics
+    assert 'codex_as_api_upstream_errors_total{kind="unauthorized"} 2' in metrics
+    assert "codex_as_api_failovers_total 1" in metrics
+    assert "codex_as_api_refresh_successes_total 1" in metrics
+    assert "codex_as_api_repins_total 1" in metrics
+
+
+def test_provider_401_traverses_three_accounts(make_jwt, tmp_path, monkeypatch):
+    from codex_as_api.provider import ChatGPTOAuthProvider
+
+    first, second, third = _write_pool_auth(make_jwt, tmp_path, ["acc-a", "acc-b", "acc-c"])
+    pool = AuthPool([first, second, third])
+    monkeypatch.setattr("codex_as_api.auth_pool.random.choice", lambda items: items[0])
+    provider = ChatGPTOAuthProvider(
+        auth_json_paths=[str(first), str(second), str(third)],
+        auth_pool=pool,
+    )
+    opened_accounts: list[str] = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return b'{"output":[]}'
+
+    def fake_urlopen(request, timeout=None):
+        del timeout
+        account = request.headers["Chatgpt-account-id"]
+        opened_accounts.append(account)
+        if account != "acc-c":
+            raise urllib.error.HTTPError(
+                request.full_url,
+                401,
+                "unauthorized",
+                {},
+                io.BytesIO(b"expired"),
+            )
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("codex_as_api.provider.refresh_after_unauthorized", lambda token: token)
+
+    assert provider._request_json("/responses/compact", {}) == b'{"output":[]}'  # noqa: SLF001
+    assert opened_accounts == ["acc-a", "acc-a", "acc-b", "acc-b", "acc-c"]
+
+
+def test_provider_all_accounts_401_each_get_initial_and_refresh_attempt(
+    make_jwt, tmp_path, monkeypatch
+):
+    from codex_as_api.provider import ChatGPTOAuthProvider
+
+    paths = _write_pool_auth(make_jwt, tmp_path, ["acc-a", "acc-b", "acc-c"])
+    pool = AuthPool(paths)
+    monkeypatch.setattr("codex_as_api.auth_pool.random.choice", lambda items: items[0])
+    provider = ChatGPTOAuthProvider(
+        auth_json_paths=[str(path) for path in paths],
+        auth_pool=pool,
+    )
+    opened_accounts: list[str] = []
+
+    def fake_urlopen(request, timeout=None):
+        del timeout
+        opened_accounts.append(request.headers["Chatgpt-account-id"])
+        raise urllib.error.HTTPError(
+            request.full_url,
+            401,
+            "unauthorized",
+            {},
+            io.BytesIO(b"expired"),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("codex_as_api.provider.refresh_after_unauthorized", lambda token: token)
+
+    with pytest.raises(ChatGPTOAuthUpstreamError) as raised:
+        provider._request_json("/responses/compact", {})  # noqa: SLF001
+
+    assert raised.value.status == 401
+    assert opened_accounts == ["acc-a", "acc-a", "acc-b", "acc-b", "acc-c", "acc-c"]
+
+
+@pytest.mark.parametrize("status", [429, 529])
+def test_provider_rate_limit_traverses_all_remaining_accounts(
+    make_jwt, tmp_path, monkeypatch, status
+):
+    from codex_as_api.provider import ChatGPTOAuthProvider
+
+    paths = _write_pool_auth(make_jwt, tmp_path, ["acc-a", "acc-b", "acc-c"])
+    pool = AuthPool(paths)
+    monkeypatch.setattr("codex_as_api.auth_pool.random.choice", lambda items: items[0])
+    provider = ChatGPTOAuthProvider(
+        auth_json_paths=[str(path) for path in paths],
+        auth_pool=pool,
+    )
+    opened_accounts: list[str] = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return b'{"output":[]}'
+
+    def fake_urlopen(request, timeout=None):
+        del timeout
+        account = request.headers["Chatgpt-account-id"]
+        opened_accounts.append(account)
+        if account != "acc-c":
+            raise urllib.error.HTTPError(
+                request.full_url,
+                status,
+                "limited",
+                {},
+                io.BytesIO(b"limited"),
+            )
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    assert provider._request_json("/responses/compact", {}) == b'{"output":[]}'  # noqa: SLF001
+    assert opened_accounts == ["acc-a", "acc-b", "acc-c"]
 
 
 @pytest.mark.parametrize("failure", [400, 500, "network"])

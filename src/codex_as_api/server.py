@@ -10,6 +10,8 @@ import logging
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from collections.abc import Iterator
 from datetime import datetime, timezone
@@ -21,12 +23,14 @@ from .auth import (
     ChatGPTOAuthMissingError,
     ChatGPTOAuthUpstreamError,
     resolve_auth_paths,
+    token_for_request,
 )
 from .auth_pool import AuthPool
 from .codex_config import load_codex_config
 from .messages import Message, MessageRole, ToolSchema
 from .model_capabilities import capability_for_model, load_model_capabilities
 from .o200k_tokenizer import count_ordinary
+from .observability import METRICS
 from .provider import ChatGPTOAuthProvider
 
 
@@ -50,6 +54,10 @@ MODEL = _env_str("CODEX_AS_API_MODEL", CODEX_CONFIG.model or "gpt-5.5")
 AUTH_PATH = os.getenv("CODEX_AS_API_AUTH_PATH")
 REFRESH_ALL_INTERVAL_ENV = "CODEX_AS_API_REFRESH_ALL_INTERVAL"
 DEFAULT_REFRESH_ALL_INTERVAL = 240
+HEALTH_CACHE_TTL_ENV = "CODEX_AS_API_HEALTH_CACHE_TTL"
+HEALTH_PROBE_TIMEOUT_ENV = "CODEX_AS_API_HEALTH_PROBE_TIMEOUT"
+DEFAULT_HEALTH_CACHE_TTL = 15
+DEFAULT_HEALTH_PROBE_TIMEOUT = 3
 CLAUDE_CODE_SESSION_HEADER = "x-claude-code-session-id"
 _CLAUDE_CACHE_KEY_NAMESPACE = "codex-as-api:claude-code-session:"
 _ANTHROPIC_CACHE_CONTROL_TTLS = frozenset({"5m", "1h"})
@@ -59,6 +67,9 @@ _provider: ChatGPTOAuthProvider | None = None
 _auth_pool: AuthPool | None = None
 _refresh_thread: threading.Thread | None = None
 _refresh_stop = threading.Event()
+_health_cache_lock = threading.RLock()
+_health_cache_checked_at: float | None = None
+_health_cache_result = False
 _logger = logging.getLogger("codex_as_api")
 
 
@@ -86,15 +97,24 @@ def _get_provider() -> ChatGPTOAuthProvider:
 
 def _start_background_refresh(interval: int) -> None:
     global _refresh_thread
-    if interval <= 0 or _refresh_thread is not None:
+    if interval <= 0:
+        METRICS.configure_background_refresh(enabled=False, running=False)
+        return
+    if _refresh_thread is not None:
+        METRICS.configure_background_refresh(enabled=True, running=_refresh_thread.is_alive())
         return
 
     pool = _get_auth_pool()
+    METRICS.configure_background_refresh(enabled=True, running=True)
 
     def _loop() -> None:
         while not _refresh_stop.wait(interval):
             results = pool.refresh_all()
             refreshed = sum(1 for _, ok, _ in results if ok)
+            METRICS.record_background_refresh(
+                succeeded=refreshed,
+                failed=len(results) - refreshed,
+            )
             _logger.info("refreshed %d/%d accounts", refreshed, len(results))
 
     _refresh_thread = threading.Thread(target=_loop, name="codex-as-api-refresh", daemon=True)
@@ -109,6 +129,70 @@ def _stop_background_refresh() -> None:
     if thread is not None and thread.is_alive():
         thread.join(timeout=2)
     _refresh_stop.clear()
+    METRICS.configure_background_refresh(enabled=False, running=False)
+
+
+def _inbound_auth_enabled() -> bool:
+    configured = os.getenv("CODEX_AS_API_API_KEY")
+    return configured is not None and bool(configured.strip())
+
+
+def _probe_upstream_reachable() -> bool:
+    provider = _get_provider()
+    auth_path = _get_auth_pool().first_available_path()
+    timeout = _env_int(HEALTH_PROBE_TIMEOUT_ENV, DEFAULT_HEALTH_PROBE_TIMEOUT)
+    started = time.monotonic()
+    reachable = False
+    try:
+        if auth_path is None:
+            return False
+        token = token_for_request(auth_path)
+        headers = provider._headers(token, auth_json_path=str(auth_path))
+        headers.pop("Content-Type", None)
+        request = urllib.request.Request(
+            f"{provider.base_url}/responses",
+            headers=headers,
+            method="HEAD",
+        )
+        with urllib.request.urlopen(request, timeout=max(1, timeout)):
+            reachable = True
+    except urllib.error.HTTPError:
+        reachable = True
+    except ChatGPTOAuthError:
+        reachable = False
+    except (OSError, urllib.error.URLError, TimeoutError):
+        reachable = False
+    finally:
+        METRICS.record_health_probe(
+            reachable=reachable,
+            latency_seconds=time.monotonic() - started,
+        )
+    return reachable
+
+
+def _cached_health_check() -> bool:
+    global _health_cache_checked_at, _health_cache_result
+    now = time.monotonic()
+    ttl = _env_int(HEALTH_CACHE_TTL_ENV, DEFAULT_HEALTH_CACHE_TTL)
+    with _health_cache_lock:
+        if (
+            _health_cache_checked_at is not None
+            and ttl > 0
+            and now - _health_cache_checked_at < ttl
+        ):
+            return _health_cache_result
+        locally_available = _get_auth_pool().any_available()
+        result = locally_available and _probe_upstream_reachable()
+        _health_cache_checked_at = now
+        _health_cache_result = result
+        return result
+
+
+def _reset_health_cache() -> None:
+    global _health_cache_checked_at, _health_cache_result
+    with _health_cache_lock:
+        _health_cache_checked_at = None
+        _health_cache_result = False
 
 
 def _is_context_window_error(exc: BaseException | str) -> bool:
@@ -264,8 +348,9 @@ def _error_type(exc: BaseException) -> str:
 # FastAPI is an optional dependency; fail gracefully if missing.
 try:
     from fastapi import FastAPI, Request
-    from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
     from pydantic import BaseModel
+    from starlette.concurrency import run_in_threadpool
 
     app = FastAPI(
         title="codex-as-api",
@@ -344,6 +429,29 @@ try:
             return await call_next(request)
 
         return _unauthorized_response()
+
+    def _coarse_route(path: str) -> str:
+        if path == "/health":
+            return "health"
+        if path == "/metrics" or path == "/metrics.json":
+            return "metrics"
+        if path == "/v1/chat/completions":
+            return "chat"
+        if path in {"/v1/compact", "/v1/messages/compact"}:
+            return "compact"
+        if path.startswith("/v1/messages") or path in {
+            "/v1/images/generations",
+            "/v1/inspect",
+        }:
+            return "responses"
+        return "other"
+
+    @app.middleware("http")
+    async def _request_metrics(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path not in {"/metrics", "/metrics.json"} or response.status_code != 200:
+            METRICS.record_request(_coarse_route(request.url.path), response.status_code)
+        return response
 
     @app.exception_handler(ChatGPTOAuthError)
     async def _chatgpt_oauth_error_handler(_request: Request, exc: ChatGPTOAuthError) -> JSONResponse:
@@ -928,9 +1036,46 @@ try:
 </body>
 </html>"""
 
+    def _metrics_kwargs() -> dict[str, Any]:
+        pool = _get_auth_pool()
+        return {
+            "model": MODEL,
+            "reasoning_effort": _configured_reasoning_effort(),
+            "context_window": _context_window(),
+            "auto_compact_token_limit": _auto_compact_token_limit(),
+            "accounts": pool.snapshot(),
+            "pin_count": pool.pin_count(),
+            "pin_ttl_seconds": pool.pin_ttl_seconds(),
+            "inbound_auth_enabled": _inbound_auth_enabled(),
+            "rate_limit_cooldown_seconds": pool.rate_limit_cooldown_seconds(),
+            "failure_cooldown_seconds": pool.failure_cooldown_seconds(),
+            "refresh_interval_seconds": _env_int(REFRESH_ALL_INTERVAL_ENV, DEFAULT_REFRESH_ALL_INTERVAL),
+            "health_cache_ttl_seconds": _env_int(HEALTH_CACHE_TTL_ENV, DEFAULT_HEALTH_CACHE_TTL),
+            "health_probe_timeout_seconds": _env_int(HEALTH_PROBE_TIMEOUT_ENV, DEFAULT_HEALTH_PROBE_TIMEOUT),
+        }
+
+    def _wants_metrics_json(request: Request) -> bool:
+        if request.url.path == "/metrics.json":
+            return True
+        accept = request.headers.get("accept", "")
+        return "application/json" in accept.lower() and "text/plain" not in accept.lower()
+
     @app.get("/health")
-    async def health() -> dict[str, Any]:
-        return {"status": "ok", **_pool_status_data()}
+    async def health() -> Response:
+        healthy = await run_in_threadpool(_cached_health_check)
+        return Response(content=b"", status_code=200 if healthy else 503)
+
+    @app.get("/metrics", response_class=Response)
+    @app.get("/metrics.json", response_class=Response)
+    async def metrics(request: Request) -> Response:
+        METRICS.record_request("metrics", 200)
+        kwargs = _metrics_kwargs()
+        if _wants_metrics_json(request):
+            return JSONResponse(content=METRICS.render_json(**kwargs))
+        return Response(
+            content=METRICS.render(**kwargs),
+            media_type="text/plain; version=0.0.4",
+        )
 
     @app.get("/status", response_class=HTMLResponse)
     async def status_page() -> HTMLResponse:

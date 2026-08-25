@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import queue
 import threading
+import urllib.error
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -143,15 +145,19 @@ def client(monkeypatch, auth_json_factory, recording_backend: RecordingBackend):
 
     import codex_as_api.server as server_mod
 
+    auth_path = auth_json_factory()
     monkeypatch.setattr(
         server_mod,
         "_provider",
         ChatGPTOAuthProvider(
             base_url=recording_backend.base_url,
-            auth_json_path=str(auth_json_factory()),
+            auth_json_path=str(auth_path),
             timeout=2,
         ),
     )
+    monkeypatch.setattr(server_mod, "_auth_pool", server_mod.AuthPool([auth_path]))
+    server_mod._reset_health_cache()
+    server_mod.METRICS.reset()
     return TestClient(server_mod.app, raise_server_exceptions=False)
 
 
@@ -171,17 +177,175 @@ def _clear_inbound_api_key(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_health_returns_ok(client):
+def test_health_returns_exact_minimal_ok(client):
     resp = client.get("/health")
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "ok"
-    assert "auth_available" in body
-    assert "model" in body
-    assert "codex_config_path" not in body
-    assert "context_window" in body
-    assert "auto_compact_token_limit" in body
-    assert "reasoning_effort" in body
+    assert resp.content == b""
+    assert resp.text == ""
+    assert "model" not in resp.text
+    assert "account" not in resp.text
+    assert "auth" not in resp.text.lower()
+
+
+def test_health_returns_503_without_locally_usable_auth(client, monkeypatch, tmp_path):
+    import codex_as_api.server as server_mod
+
+    monkeypatch.setattr(server_mod, "_auth_pool", server_mod.AuthPool([tmp_path / "missing.json"]))
+    monkeypatch.setattr(
+        server_mod,
+        "_probe_upstream_reachable",
+        lambda: pytest.fail("health must not probe upstream without local auth"),
+    )
+    server_mod._reset_health_cache()
+
+    response = client.get("/health")
+
+    assert response.status_code == 503
+    assert response.content == b""
+    assert response.text == ""
+    assert str(tmp_path) not in response.text
+
+
+def test_health_treats_any_upstream_http_response_as_reachable(client, monkeypatch):
+    import codex_as_api.server as server_mod
+
+    def http_error(_request, timeout=None):
+        del timeout
+        raise urllib.error.HTTPError(
+            "https://example.test/responses",
+            405,
+            "method not allowed",
+            {},
+            io.BytesIO(),
+        )
+
+    monkeypatch.setattr(server_mod.urllib.request, "urlopen", http_error)
+    server_mod._reset_health_cache()
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.content == b""
+
+
+def test_health_probe_uses_live_token_against_codex_responses(client, monkeypatch):
+    import codex_as_api.server as server_mod
+
+    captured: dict[str, Any] = {}
+
+    class _Empty:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b""
+
+    def capture(request, timeout=None):
+        del timeout
+        captured["url"] = request.full_url
+        captured["method"] = request.get_method()
+        captured["headers"] = {key.lower(): value for key, value in request.header_items()}
+        return _Empty()
+
+    monkeypatch.setattr(server_mod.urllib.request, "urlopen", capture)
+    server_mod._reset_health_cache()
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.content == b""
+    assert captured["method"] == "HEAD"
+    assert captured["url"].rstrip("/").endswith("/responses")
+    assert captured["headers"]["authorization"].startswith("Bearer ")
+    assert "refresh-token" not in str(captured["headers"]).lower()
+    assert "refresh_token" not in str(captured["headers"]).lower()
+
+
+@pytest.mark.parametrize("failure", [OSError("connect failed"), TimeoutError("timed out")])
+def test_health_returns_503_on_connectivity_failure(client, monkeypatch, failure):
+    import codex_as_api.server as server_mod
+
+    def fail(_request, timeout=None):
+        del timeout
+        raise failure
+
+    monkeypatch.setattr(server_mod.urllib.request, "urlopen", fail)
+    server_mod._reset_health_cache()
+
+    response = client.get("/health")
+
+    assert response.status_code == 503
+    assert response.content == b""
+    assert response.text == ""
+
+
+def test_health_probe_result_is_cached(client, monkeypatch):
+    import codex_as_api.server as server_mod
+
+    calls = 0
+
+    def reachable():
+        nonlocal calls
+        calls += 1
+        return True
+
+    monkeypatch.setenv("CODEX_AS_API_HEALTH_CACHE_TTL", "30")
+    monkeypatch.setattr(server_mod, "_probe_upstream_reachable", reachable)
+    server_mod._reset_health_cache()
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/health").status_code == 200
+    assert calls == 1
+
+
+def test_metrics_exposes_operational_state_without_secrets(client, auth_json_factory):
+    import codex_as_api.server as server_mod
+
+    secret_path = auth_json_factory()
+    server_mod._reset_health_cache()
+    assert client.get("/health").status_code == 200
+    first = client.get("/metrics")
+    second = client.get("/metrics")
+
+    assert first.status_code == 200
+    assert first.headers["content-type"].startswith("text/plain; version=0.0.4")
+    required = [
+        "codex_as_api_build_info",
+        "codex_as_api_uptime_seconds",
+        "codex_as_api_accounts_configured",
+        "codex_as_api_account_available",
+        "codex_as_api_sticky_pins",
+        "codex_as_api_http_requests_total",
+        "codex_as_api_upstream_attempts_total",
+        "codex_as_api_failovers_total",
+        "codex_as_api_health_probe_reachable 1",
+        "codex_as_api_background_refresh_enabled",
+        "codex_as_api_inbound_auth_enabled 0",
+        "codex_as_api_rate_limit_cooldown_seconds",
+        "codex_as_api_refresh_interval_seconds",
+        "codex_as_api_health_last_success_timestamp_seconds",
+    ]
+    assert all(metric in first.text for metric in required)
+    assert 'route="metrics",status="200"} 2' in second.text
+    assert str(secret_path) not in second.text
+    assert "access-token" not in second.text
+    assert "refresh-token" not in second.text
+
+    json_metrics = client.get("/metrics.json")
+    assert json_metrics.status_code == 200
+    body = json_metrics.json()
+    assert body["accounts_configured"] >= 1
+    assert body["health"]["reachable"] is True
+    assert body["health"]["last_success_at"] is not None
+    assert body["inbound_auth_enabled"] is False
+    assert str(secret_path) not in json_metrics.text
+
+    accepted = client.get("/metrics", headers={"Accept": "application/json"})
+    assert accepted.status_code == 200
+    assert accepted.json()["version"] == body["version"]
 
 
 # ---------------------------------------------------------------------------
@@ -200,14 +364,14 @@ class TestInboundApiKeyAuth:
     def test_auth_disabled_when_secret_unset(self, client):
         resp = client.get("/health")
         assert resp.status_code == 200
-        assert resp.json()["status"] == "ok"
+        assert resp.content == b""
 
     def test_auth_returns_401_without_credentials(self, client, monkeypatch):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
 
         health = client.get("/health")
         assert health.status_code == 200
-        assert health.json()["status"] == "ok"
+        assert health.content == b""
 
         chat = client.post(
             "/v1/chat/completions",
@@ -217,6 +381,37 @@ class TestInboundApiKeyAuth:
         assert chat.json() == {
             "error": {"message": "Unauthorized", "type": "authentication_error"}
         }
+
+        metrics = client.get("/metrics")
+        assert metrics.status_code == 401
+        assert client.get("/metrics.json").status_code == 401
+
+    def test_metrics_accepts_bearer_and_omits_secrets(self, client, monkeypatch, auth_json_factory):
+        monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
+        secret_path = auth_json_factory()
+
+        metrics = client.get("/metrics", headers={"Authorization": f"Bearer {_TEST_API_SECRET}"})
+        assert metrics.status_code == 200
+        assert metrics.headers["content-type"].startswith("text/plain; version=0.0.4")
+        assert "codex_as_api_inbound_auth_enabled 1" in metrics.text
+        assert "codex_as_api_accounts_configured" in metrics.text
+        assert 'account="account-1"' in metrics.text
+        assert str(secret_path) not in metrics.text
+        assert _TEST_API_SECRET not in metrics.text
+        assert "access-token" not in metrics.text
+        assert "refresh-token" not in metrics.text
+
+        payload = client.get(
+            "/metrics.json",
+            headers={"Authorization": f"Bearer {_TEST_API_SECRET}"},
+        )
+        assert payload.status_code == 200
+        body = payload.json()
+        assert body["inbound_auth_enabled"] is True
+        assert body["accounts"][0]["id"] == "account-1"
+        assert "path" not in body["accounts"][0]
+        assert _TEST_API_SECRET not in payload.text
+        assert str(secret_path) not in payload.text
 
     def test_auth_accepts_basic_password(self, client, monkeypatch):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
@@ -383,7 +578,7 @@ def test_model_environment_value_is_trimmed_and_whitespace_uses_default(monkeypa
     assert server_mod._env_str("CODEX_AS_API_MODEL", "gpt-5.5") == "gpt-5.5"
 
 
-def test_health_uses_sol_catalog_context_compaction_and_effort(client, monkeypatch):
+def test_metrics_uses_sol_catalog_context_compaction_and_effort(client, monkeypatch):
     import codex_as_api.server as server_mod
 
     monkeypatch.setattr(server_mod, "MODEL", "gpt-5.6-sol")
@@ -393,16 +588,15 @@ def test_health_uses_sol_catalog_context_compaction_and_effort(client, monkeypat
         CodexConfig(codex_home="/tmp/codex", config_path="/tmp/codex/config.toml"),
     )
 
-    response = client.get("/health")
+    response = client.get("/metrics")
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["context_window"] == 272_000
-    assert body["auto_compact_token_limit"] == 244_800
-    assert body["reasoning_effort"] == "low"
+    assert "codex_as_api_context_window_tokens 272000" in response.text
+    assert "codex_as_api_auto_compact_token_limit_tokens 244800" in response.text
+    assert 'reasoning_effort="low"' in response.text
 
 
-def test_health_clamps_config_overrides_to_catalog_limits_without_wire_normalization(client, monkeypatch):
+def test_metrics_clamps_config_overrides_to_catalog_limits_without_wire_normalization(client, monkeypatch):
     import codex_as_api.server as server_mod
 
     monkeypatch.setattr(server_mod, "MODEL", "gpt-5.6-sol")
@@ -418,16 +612,15 @@ def test_health_clamps_config_overrides_to_catalog_limits_without_wire_normaliza
         ),
     )
 
-    response = client.get("/health")
+    response = client.get("/metrics")
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["context_window"] == 272_000
-    assert body["auto_compact_token_limit"] == 244_800
-    assert body["reasoning_effort"] == "ultra"
+    assert "codex_as_api_context_window_tokens 272000" in response.text
+    assert "codex_as_api_auto_compact_token_limit_tokens 244800" in response.text
+    assert 'reasoning_effort="ultra"' in response.text
 
 
-def test_health_unknown_model_keeps_legacy_context_fallback(client, monkeypatch):
+def test_metrics_unknown_model_keeps_legacy_context_fallback(client, monkeypatch):
     import codex_as_api.server as server_mod
 
     monkeypatch.setattr(server_mod, "MODEL", "unknown-model")
@@ -437,16 +630,15 @@ def test_health_unknown_model_keeps_legacy_context_fallback(client, monkeypatch)
         CodexConfig(codex_home="/tmp/codex", config_path="/tmp/codex/config.toml"),
     )
 
-    response = client.get("/health")
+    response = client.get("/metrics")
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["context_window"] == 200_000
-    assert body["auto_compact_token_limit"] == 160_000
-    assert body["reasoning_effort"] is None
+    assert "codex_as_api_context_window_tokens 200000" in response.text
+    assert "codex_as_api_auto_compact_token_limit_tokens 160000" in response.text
+    assert 'reasoning_effort="none"' in response.text
 
 
-def test_health_clamps_unknown_model_compact_override_to_fallback_context(client, monkeypatch):
+def test_metrics_clamps_unknown_model_compact_override_to_fallback_context(client, monkeypatch):
     import codex_as_api.server as server_mod
 
     monkeypatch.setattr(server_mod, "MODEL", "unknown-model")
@@ -460,13 +652,13 @@ def test_health_clamps_unknown_model_compact_override_to_fallback_context(client
         ),
     )
 
-    response = client.get("/health")
+    response = client.get("/metrics")
 
     assert response.status_code == 200
-    assert response.json()["auto_compact_token_limit"] == 180_000
+    assert "codex_as_api_auto_compact_token_limit_tokens 180000" in response.text
 
 
-def test_health_rejects_empty_config_effort(client, monkeypatch):
+def test_health_does_not_disclose_or_validate_detailed_config(client, monkeypatch):
     import codex_as_api.server as server_mod
 
     monkeypatch.setattr(
@@ -481,11 +673,8 @@ def test_health_rejects_empty_config_effort(client, monkeypatch):
 
     response = client.get("/health")
 
-    assert response.status_code == 500
-    assert response.json()["error"] == {
-        "message": "reasoning_effort must be a non-empty string when provided",
-        "type": "chatgpt_oauth_error",
-    }
+    assert response.status_code == 200
+    assert response.text == ""
 
 
 def test_empty_config_effort_fails_before_opening_stream(client, monkeypatch):
@@ -2657,6 +2846,8 @@ def test_anthropic_stream_does_not_block_concurrent_claude_code_requests(monkeyp
             }
 
     monkeypatch.setattr(server_mod, "_provider", GatedProvider())
+    monkeypatch.setattr(server_mod, "_probe_upstream_reachable", lambda: True)
+    server_mod._reset_health_cache()
     stream_result: dict[str, Any] = {}
     health_result: dict[str, Any] = {}
 
