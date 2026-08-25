@@ -8,7 +8,6 @@ import html
 import json
 import logging
 import os
-import pathlib
 import threading
 import time
 import uuid
@@ -317,6 +316,8 @@ try:
 
     @app.middleware("http")
     async def _inbound_api_key_auth(request: Request, call_next):
+        if request.url.path == "/health":
+            return await call_next(request)
         configured_secret = os.getenv(_INBOUND_API_KEY_ENV)
         if configured_secret is None or not configured_secret.strip():
             return await call_next(request)
@@ -341,21 +342,6 @@ try:
         header_value = request.headers.get(api_key_header)
         if header_value is not None and hmac.compare_digest(header_value.encode("utf-8"), secret_bytes):
             return await call_next(request)
-
-        path = request.scope.get("path", "")
-        if path.startswith("/"):
-            first_segment, separator, rest = path[1:].partition("/")
-            if (
-                first_segment
-                and first_segment != "v1"
-                and hmac.compare_digest(first_segment.encode("utf-8"), secret_bytes)
-            ):
-                new_path = f"/{rest}" if separator else "/"
-                request.scope["path"] = new_path
-                raw_path = request.scope.get("raw_path")
-                if raw_path is not None:
-                    request.scope["raw_path"] = new_path.encode("utf-8")
-                return await call_next(request)
 
         return _unauthorized_response()
 
@@ -782,18 +768,10 @@ try:
             "auth_available": pool.any_available(),
             "auth_accounts": pool.snapshot(),
             "model": MODEL,
-            "codex_config_path": CODEX_CONFIG.config_path,
             "context_window": _context_window(),
             "auto_compact_token_limit": _auto_compact_token_limit(),
             "reasoning_effort": _configured_reasoning_effort(),
         }
-
-    def _account_display_name(path_value: object, index: int) -> str:
-        if isinstance(path_value, str) and path_value:
-            stem = pathlib.Path(path_value).stem
-            if stem and stem not in {".", ".."}:
-                return stem
-        return f"account-{index + 1}"
 
     def _render_status_html(data: dict[str, Any]) -> str:
         overall = "ok" if data["auth_available"] else "degraded"
@@ -809,7 +787,7 @@ try:
         for index, account in enumerate(data["auth_accounts"]):
             if not isinstance(account, dict):
                 continue
-            name = html.escape(_account_display_name(account.get("path"), index))
+            name = html.escape(str(account.get("id") or f"account-{index + 1}"))
             available = account.get("available")
             cooling = account.get("cooling_down")
             if available and not cooling:

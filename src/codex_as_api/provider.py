@@ -975,24 +975,6 @@ class ChatGPTOAuthProvider:
         last_exc: BaseException | None = None
         path_attempts = 2 if self._auth_pool is not None else 1
         for path_attempt in range(path_attempts):
-            if (
-                path_attempt == 1
-                and self._auth_pool is not None
-                and isinstance(last_exc, ChatGPTOAuthUpstreamError)
-                and last_exc.status in (429, 529)
-            ):
-                self._auth_pool.mark_rate_limited(auth_path, last_exc)
-                _logger.warning(
-                    "auth account rate limited path=%s status=%d",
-                    auth_path,
-                    last_exc.status,
-                )
-            if path_attempt == 1 and self._auth_pool is not None:
-                failover_path = self._auth_pool.pick()
-                if conversation_key is not None:
-                    self._auth_pool.repin(conversation_key, failover_path)
-                auth_path = str(failover_path)
-                self._refresh_payload_metadata_for_auth_path(payload, auth_path)
             token_values: tuple[str | None, ...] = (None,)
             for attempt in range(2):
                 token = token_for_request(auth_path)
@@ -1010,12 +992,15 @@ class ChatGPTOAuthProvider:
                 )
                 try:
                     if stream:
-                        result = self._read_sse_response(req)
+                        response = urllib.request.urlopen(req, timeout=self.timeout)
+                        result = self._read_sse_response(response)
                     else:
                         with urllib.request.urlopen(req, timeout=self.timeout) as response:
                             result = bytes(response.read())
                     if self._auth_pool is not None:
                         self._auth_pool.mark_success(auth_path)
+                        if conversation_key is not None:
+                            self._auth_pool.repin(conversation_key, auth_path)
                     return result
                 except urllib.error.HTTPError as exc:
                     body = exc.read().decode("utf-8", "replace")
@@ -1029,49 +1014,60 @@ class ChatGPTOAuthProvider:
                     )
                     if exc.code == 401 and self._auth_pool is not None:
                         self._auth_pool.mark_failure(auth_path, last_exc)
-                    break
+                    if (
+                        exc.code in (429, 529)
+                        and path_attempt == 0
+                        and self._auth_pool is not None
+                    ):
+                        self._auth_pool.mark_rate_limited(auth_path, last_exc)
+                        _logger.warning(
+                            "auth account rate limited status=%d",
+                            exc.code,
+                        )
+                        failover_path = self._auth_pool.pick()
+                        auth_path = str(failover_path)
+                        self._refresh_payload_metadata_for_auth_path(payload, auth_path)
+                        break
+                    raise last_exc from exc
                 except Exception as exc:  # noqa: BLE001
                     last_exc = ChatGPTOAuthError(
                         f"ChatGPT OAuth request failed: {redact_text(str(exc), *token_values)}"
                     )
-                    break
+                    raise last_exc from exc
         if last_exc is None:
             raise ChatGPTOAuthError("ChatGPT OAuth request failed without a response")
         raise last_exc
 
-    def _read_sse_response(self, req: urllib.request.Request) -> Iterator[dict[str, Any]]:
-        token_values: tuple[str | None, ...] = (None,)
+    def _read_sse_response(self, response: Any) -> Iterator[dict[str, Any]]:
+        with self._active_response_lock:
+            self._active_responses.add(response)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                with self._active_response_lock:
-                    self._active_responses.add(response)
-                block: list[str] = []
-                try:
-                    while True:
-                        raw_line = response.readline()
-                        if raw_line == b"":
-                            if block:
-                                event = _decode_sse_block(block)
-                                if event is not None:
-                                    yield event
-                            return
-                        line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
-                        if line == "":
-                            event = _decode_sse_block(block)
-                            block = []
-                            if event is not None:
-                                yield event
-                            continue
-                        block.append(line)
-                finally:
-                    with self._active_response_lock:
-                        self._active_responses.discard(response)
-        except urllib.error.HTTPError:
-            raise
+            block: list[str] = []
+            while True:
+                raw_line = response.readline()
+                if raw_line == b"":
+                    if block:
+                        event = _decode_sse_block(block)
+                        if event is not None:
+                            yield event
+                    return
+                line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                if line == "":
+                    event = _decode_sse_block(block)
+                    block = []
+                    if event is not None:
+                        yield event
+                    continue
+                block.append(line)
         except Exception as exc:  # noqa: BLE001
-            raise ChatGPTOAuthError(
-                f"ChatGPT OAuth request failed: {redact_text(str(exc), *token_values)}"
-            ) from exc
+            if isinstance(exc, ChatGPTOAuthError):
+                raise
+            raise ChatGPTOAuthError(f"ChatGPT OAuth response stream failed: {redact_text(str(exc))}") from exc
+        finally:
+            with self._active_response_lock:
+                self._active_responses.discard(response)
+            with suppress(Exception):
+                response.close()
 
 
 def _validate_non_empty_string(value: object, field: str) -> str:

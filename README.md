@@ -19,7 +19,7 @@ Use ChatGPT / Codex OAuth as a local OpenAI-compatible API server.
 - **Codex config aware** — reads `CODEX_HOME` / `~/.codex/config.toml` for model, reasoning-effort, and context-window settings
 - **Token estimate & compaction helpers** — Anthropic-compatible `/v1/messages/count_tokens` and `/v1/messages/compact`
 - **Auto auth** — reads `~/.codex/auth.json` and auto-refreshes OAuth tokens
-- **3 implementations** — Python, TypeScript (npm), and Rust — identical behavior
+- **3 implementations** — Python, TypeScript (npm), and Rust; implementation-specific features are noted below
 
 ## What it does
 
@@ -123,7 +123,7 @@ All versions bind to `127.0.0.1:18080` (localhost only) by default.
 
 ## Configuration
 
-Environment variables (Python, Rust, and TypeScript):
+Environment variables shared by Python, Rust, and TypeScript:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -135,6 +135,37 @@ Environment variables (Python, Rust, and TypeScript):
 | `CODEX_AS_API_RESPONSES_LITE` | `auto` | Responses Lite mode: `auto`, `on`, or `off` |
 | `CODEX_AS_API_CODEX_METADATA` | `off` | Add Codex-style per-turn `client_metadata` and related backend headers |
 | `CODEX_HOME` | `~/.codex` | Codex home directory used for `auth.json` and `config.toml` discovery |
+
+### Python multi-account and inbound authentication
+
+The multi-account auth pool and inbound API-key controls currently apply to the
+Python implementation only; TypeScript and Rust do not yet provide parity.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CODEX_AS_API_AUTH_PATHS` | unset | Comma-separated OAuth credential paths. Commas are portable, including for Windows drive paths. A single legacy `os.pathsep`-separated value is also accepted when it is unambiguous. |
+| `CODEX_AS_API_API_KEY` | unset | Optional shared secret protecting API routes and `/status`. |
+| `CODEX_AS_API_API_KEY_HEADER` | `X-Api-Key` | Configured inbound secret header name. |
+| `CODEX_AS_API_PIN_TTL` | `7200` | Sliding conversation-to-account pin lifetime in seconds; `0` disables pins. |
+| `CODEX_AS_API_RATE_LIMIT_COOLDOWN` | `900` | Account cooldown after upstream HTTP 429 or 529, in seconds. |
+| `CODEX_AS_API_REFRESH_ALL_INTERVAL` | `240` | Background credential refresh interval in seconds; `0` disables it. |
+
+When `CODEX_AS_API_API_KEY` is set, clients may authenticate with
+`Authorization: Bearer <key>`, HTTP Basic authentication (the password is the
+key), or the configured API-key header. Keys in URL path segments are not
+accepted because URLs commonly appear in logs, history, and referrers.
+
+The pool uses `prompt_cache_key` as its sticky conversation key, falling back
+to non-empty `client_metadata.session_id` for Chat requests. Requests with
+neither identifier select a healthy account randomly without creating a pin.
+Upstream 429/529 responses cool down that account and retry once with another
+healthy account; successful failover repins the conversation. OAuth 401
+responses refresh the selected credential and retry it.
+
+`GET /health` is intentionally unauthenticated for load balancers and returns
+only non-sensitive account indexes plus availability/cooldown state. API
+routes and `GET /status` remain protected when inbound authentication is
+enabled. Neither endpoint exposes tokens or absolute credential/config paths.
 
 The server also reads root-level Codex CLI settings from `~/.codex/config.toml`:
 
@@ -373,11 +404,13 @@ curl http://localhost:18080/v1/compact \
 
 ### `GET /health`
 
-Health check. Returns auth availability, configured model and reasoning effort, Codex config path, and context-window settings.
+Unauthenticated health check. Returns auth availability, non-sensitive account
+indexes and availability/cooldown state, configured model and reasoning effort,
+and context-window settings. It does not return credential or config paths.
 
 ```bash
 curl http://localhost:18080/health
-# {"status":"ok","auth_available":true,"model":"gpt-5.6-sol","reasoning_effort":"high","codex_config_path":"/Users/me/.codex/config.toml","context_window":272000,"auto_compact_token_limit":244800}
+# {"status":"ok","auth_available":true,"auth_accounts":[{"id":"account-1","available":true,"cooling_down":false}],"model":"gpt-5.6-sol","reasoning_effort":"high","context_window":272000,"auto_compact_token_limit":244800}
 ```
 
 ## Codex-Specific Features

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import io
 import json
 import pathlib
 import threading
 import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from codex_as_api.auth import refresh_all, resolve_auth_paths
+from codex_as_api.auth import ChatGPTOAuthUpstreamError, refresh_all, resolve_auth_paths
 from codex_as_api.auth_pool import FAILURE_COOLDOWN_SECONDS, AuthPool
 
 
@@ -49,6 +53,18 @@ def test_resolve_auth_paths_windows_drive_not_split(tmp_path, monkeypatch):
     monkeypatch.delenv("CODEX_AS_API_AUTH_PATH", raising=False)
     paths = resolve_auth_paths(win_path)
     assert paths == [pathlib.Path(win_path)]
+
+
+def test_resolve_auth_paths_comma_separated_windows_drives(monkeypatch):
+    monkeypatch.delenv("CODEX_AS_API_AUTH_PATHS", raising=False)
+    monkeypatch.delenv("CODEX_AS_API_AUTH_PATH", raising=False)
+    first = "C:\\Users\\one\\.codex\\auth.json"
+    second = "D:\\Users\\two\\.codex\\auth.json"
+
+    assert resolve_auth_paths(f"{first},{second}") == [
+        pathlib.Path(first),
+        pathlib.Path(second),
+    ]
 
 
 def test_resolve_auth_paths_uniquifies_preserving_order(tmp_path):
@@ -248,7 +264,7 @@ def test_auth_pool_snapshot_uses_resolved_paths(auth_json_factory):
     path = auth_json_factory(account_id="acc-snap")
     pool = AuthPool([path])
     snapshot = pool.snapshot()
-    assert snapshot == [{"path": str(path.resolve()), "available": True, "cooling_down": False}]
+    assert snapshot == [{"id": "account-1", "available": True, "cooling_down": False}]
 
 
 def test_background_refresh_interval_zero_does_not_require_thread(monkeypatch):
@@ -315,9 +331,12 @@ def test_health_reports_auth_accounts(auth_json_factory, monkeypatch, tmp_path, 
     body = response.json()
     assert body["auth_available"] is True
     assert len(body["auth_accounts"]) == 2
-    assert all("path" in account and "available" in account for account in body["auth_accounts"])
+    assert [account["id"] for account in body["auth_accounts"]] == ["account-1", "account-2"]
+    assert all("available" in account for account in body["auth_accounts"])
     assert all("cooling_down" in account for account in body["auth_accounts"])
     assert all("access_token" not in str(account) for account in body["auth_accounts"])
+    assert str(first.resolve()) not in response.text
+    assert str(second.resolve()) not in response.text
 
 
 def _write_pool_auth(make_jwt, tmp_path, accounts: list[str]) -> list[pathlib.Path]:
@@ -439,7 +458,7 @@ def test_auth_pool_rate_limit_cooldown_expires(make_jwt, tmp_path, monkeypatch):
     replacement = pool.pick("conversation-a")
     assert replacement == second
     now["value"] += 31
-    first_entry = next(entry for entry in pool.snapshot() if entry["path"] == str(first.resolve()))
+    first_entry = pool.snapshot()[0]
     assert first_entry["available"] is True
     assert pool.pick("conversation-a") == replacement
 
@@ -457,12 +476,12 @@ def test_auth_pool_rate_limit_cooldown_independent_from_auth_failure(make_jwt, t
     pool.mark_failure(first, "refresh failed")
     assert pool.pick("conversation-a") == second
     now["value"] += FAILURE_COOLDOWN_SECONDS + 1
-    first_entry = next(entry for entry in pool.snapshot() if entry["path"] == str(first.resolve()))
+    first_entry = pool.snapshot()[0]
     assert first_entry["available"] is True
     monkeypatch.setattr("codex_as_api.auth_pool.random.choice", lambda items: first)
     assert pool.pick() == first
     pool.mark_rate_limited(first, "HTTP 429")
-    first_entry = next(entry for entry in pool.snapshot() if entry["path"] == str(first.resolve()))
+    first_entry = pool.snapshot()[0]
     assert first_entry["available"] is False
     assert first_entry["cooling_down"] is True
     monkeypatch.setattr("codex_as_api.auth_pool.random.choice", lambda items: items[0])
@@ -678,6 +697,169 @@ def test_provider_selects_auth_once_with_codex_metadata(make_jwt, tmp_path, monk
         )
     )
     assert pick_calls["count"] == 1
+
+
+def test_provider_stream_rate_limit_opens_inside_failover_and_repins(
+    make_jwt, tmp_path, monkeypatch
+):
+    from codex_as_api.messages import Message, MessageRole
+    from codex_as_api.provider import ChatGPTOAuthProvider
+
+    first, second = _write_pool_auth(make_jwt, tmp_path, ["acc-a", "acc-b"])
+    pool = AuthPool([first, second])
+    monkeypatch.setattr("codex_as_api.auth_pool.random.choice", lambda items: items[0])
+    opened_accounts: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            account = self.headers["ChatGPT-Account-Id"]
+            opened_accounts.append(account)
+            if account == "acc-a":
+                encoded = b"rate limited"
+                self.send_response(429)
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+                return
+            encoded = (
+                b'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+                b'data: {"type":"response.completed","response":{"id":"resp-2","usage":{}}}\n\n'
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, _format: str, *args: object) -> None:
+            del args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    provider = ChatGPTOAuthProvider(
+        base_url=f"http://{host}:{port}",
+        auth_json_paths=[str(first), str(second)],
+        auth_pool=pool,
+        timeout=2,
+    )
+    success_paths: list[pathlib.Path] = []
+    original_mark_success = pool.mark_success
+
+    def record_success(path):
+        success_paths.append(pathlib.Path(path))
+        original_mark_success(path)
+
+    monkeypatch.setattr(pool, "mark_success", record_success)
+    try:
+        events = list(
+            provider.chat_stream(
+                [
+                    Message(role=MessageRole.SYSTEM, content="system"),
+                    Message(role=MessageRole.USER, content="hello"),
+                ],
+                model="gpt-5.5",
+                prompt_cache_key="conversation-stream",
+            )
+        )
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+    assert opened_accounts == ["acc-a", "acc-b"]
+    assert success_paths == [second]
+    assert any(event.get("text") == "ok" for event in events)
+    assert pool.pick("conversation-stream") == second
+    assert next(item for item in pool.snapshot() if item["id"] == "account-1")["cooling_down"] is True
+
+
+def test_provider_sse_401_refreshes_before_retry(auth_json_factory, monkeypatch):
+    from codex_as_api.provider import ChatGPTOAuthProvider
+
+    auth_path = auth_json_factory()
+    provider = ChatGPTOAuthProvider(auth_json_path=str(auth_path))
+    calls = 0
+    refreshes = 0
+
+    class Response:
+        def close(self):
+            return None
+
+        def readline(self):
+            return b""
+
+    def fake_urlopen(_request, timeout=None):
+        nonlocal calls
+        del timeout
+        calls += 1
+        if calls == 1:
+            raise urllib.error.HTTPError(
+                "https://example.test/responses",
+                401,
+                "unauthorized",
+                {},
+                io.BytesIO(b"expired"),
+            )
+        return Response()
+
+    def fake_refresh(_token):
+        nonlocal refreshes
+        refreshes += 1
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("codex_as_api.provider.refresh_after_unauthorized", fake_refresh)
+
+    assert list(provider._request_sse("/responses", {})) == []  # noqa: SLF001
+    assert calls == 2
+    assert refreshes == 1
+
+
+@pytest.mark.parametrize("failure", [400, 500, "network"])
+def test_provider_json_does_not_failover_or_repin_arbitrary_errors(
+    make_jwt, tmp_path, monkeypatch, failure
+):
+    from codex_as_api.provider import ChatGPTOAuthProvider
+
+    first, second = _write_pool_auth(make_jwt, tmp_path, ["acc-a", "acc-b"])
+    pool = AuthPool([first, second])
+    monkeypatch.setattr("codex_as_api.auth_pool.random.choice", lambda items: items[0])
+    provider = ChatGPTOAuthProvider(
+        auth_json_paths=[str(first), str(second)],
+        auth_pool=pool,
+    )
+    opened_accounts: list[str] = []
+
+    def fake_urlopen(request, timeout=None):
+        del timeout
+        opened_accounts.append(request.headers["Chatgpt-account-id"])
+        if failure == "network":
+            raise OSError("network down")
+        raise urllib.error.HTTPError(
+            request.full_url,
+            failure,
+            "failed",
+            {},
+            io.BytesIO(b"failed"),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    pool.repin("conversation-json", first)
+    payload = {
+        "prompt_cache_key": "conversation-json",
+        "__codex_request_auth_context__": {
+            "auth_path": str(first),
+            "conversation_key": "conversation-json",
+        },
+    }
+
+    expected = ChatGPTOAuthUpstreamError if isinstance(failure, int) else RuntimeError
+    with pytest.raises(expected):
+        provider._request_json("/responses/compact", payload)  # noqa: SLF001
+
+    assert opened_accounts == ["acc-a"]
+    assert pool.pick("conversation-json") == first
 
 
 def test_server_and_provider_share_auth_pool(monkeypatch, auth_json_factory, tmp_path, make_jwt):

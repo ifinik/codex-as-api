@@ -178,7 +178,7 @@ def test_health_returns_ok(client):
     assert body["status"] == "ok"
     assert "auth_available" in body
     assert "model" in body
-    assert "codex_config_path" in body
+    assert "codex_config_path" not in body
     assert "context_window" in body
     assert "auto_compact_token_limit" in body
     assert "reasoning_effort" in body
@@ -206,11 +206,8 @@ class TestInboundApiKeyAuth:
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
 
         health = client.get("/health")
-        assert health.status_code == 401
-        assert health.json() == {
-            "error": {"message": "Unauthorized", "type": "authentication_error"}
-        }
-        assert health.headers.get("www-authenticate") == 'Bearer, Basic realm="codex-as-api"'
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
 
         chat = client.post(
             "/v1/chat/completions",
@@ -225,60 +222,55 @@ class TestInboundApiKeyAuth:
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
 
         for username in ("status", "proxy", ""):
-            resp = client.get("/health", headers=_basic_auth_header(username, _TEST_API_SECRET))
+            resp = client.get("/status", headers=_basic_auth_header(username, _TEST_API_SECRET))
             assert resp.status_code == 200, username
-            assert resp.json()["status"] == "ok"
 
     def test_auth_rejects_basic_wrong_password(self, client, monkeypatch):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
 
-        resp = client.get("/health", headers=_basic_auth_header("user", "wrong-secret"))
+        resp = client.get("/status", headers=_basic_auth_header("user", "wrong-secret"))
         assert resp.status_code == 401
         assert resp.headers.get("www-authenticate") == 'Bearer, Basic realm="codex-as-api"'
 
     def test_auth_rejects_invalid_basic_base64(self, client, monkeypatch):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
 
-        resp = client.get("/health", headers={"Authorization": "Basic !!!not-base64!!!"})
+        resp = client.get("/status", headers={"Authorization": "Basic !!!not-base64!!!"})
         assert resp.status_code == 401
         assert resp.json()["error"]["type"] == "authentication_error"
 
     def test_auth_accepts_bearer_token(self, client, monkeypatch):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
 
-        resp = client.get("/health", headers={"Authorization": f"Bearer {_TEST_API_SECRET}"})
+        resp = client.get("/status", headers={"Authorization": f"Bearer {_TEST_API_SECRET}"})
         assert resp.status_code == 200
-        assert resp.json()["status"] == "ok"
 
     def test_auth_accepts_custom_header(self, client, monkeypatch):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
 
-        resp = client.get("/health", headers={"X-Api-Key": _TEST_API_SECRET})
+        resp = client.get("/status", headers={"X-Api-Key": _TEST_API_SECRET})
         assert resp.status_code == 200
-        assert resp.json()["status"] == "ok"
 
     def test_auth_accepts_custom_header_name(self, client, monkeypatch):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
         monkeypatch.setenv("CODEX_AS_API_API_KEY_HEADER", "X-Custom-Key")
 
-        resp = client.get("/health", headers={"X-Custom-Key": _TEST_API_SECRET})
+        resp = client.get("/status", headers={"X-Custom-Key": _TEST_API_SECRET})
         assert resp.status_code == 200
-        assert resp.json()["status"] == "ok"
 
-    def test_auth_accepts_url_path_prefix(self, client, monkeypatch):
+    def test_auth_rejects_url_path_prefix(self, client, monkeypatch):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
 
-        resp = client.get(f"/{_TEST_API_SECRET}/health")
-        assert resp.status_code == 200
-        assert resp.json()["status"] == "ok"
+        resp = client.get(f"/{_TEST_API_SECRET}/status")
+        assert resp.status_code == 401
 
     def test_auth_rejects_wrong_secret(self, client, monkeypatch):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
 
-        bearer = client.get("/health", headers={"Authorization": "Bearer wrong-secret"})
+        bearer = client.get("/status", headers={"Authorization": "Bearer wrong-secret"})
         assert bearer.status_code == 401
 
-        header = client.get("/health", headers={"X-Api-Key": "wrong-secret"})
+        header = client.get("/status", headers={"X-Api-Key": "wrong-secret"})
         assert header.status_code == 401
 
         path = client.get("/wrong-secret/health")
@@ -309,9 +301,10 @@ class TestStatusPage:
         assert "Proxy health dashboard" in body
         assert server_mod.MODEL in body
         assert "Auth available" in body
-        assert Path(auth_path).stem in body
+        assert "account-1" in body
         assert "Generated" in body
         assert auth_path.read_text() not in body
+        assert str(auth_path.resolve()) not in body
 
 
 def test_pinned_contract_matches_recorded_lite_responses_request(recording_backend, auth_json_factory):

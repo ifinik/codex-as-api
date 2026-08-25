@@ -97,8 +97,7 @@ class AuthPool:
             failures = dict(self._failures)
             rate_limits = dict(self._rate_limits)
         accounts: list[dict[str, object]] = []
-        for path in paths:
-            resolved = str(path.resolve())
+        for index, path in enumerate(paths):
             failed_at = failures.get(path)
             rate_limited_at = rate_limits.get(path)
             cooling_down = self._cooling_down(path, failed_at, rate_limited_at)
@@ -110,7 +109,7 @@ class AuthPool:
                 available = is_auth_locally_available(path)
             accounts.append(
                 {
-                    "path": resolved,
+                    "id": f"account-{index + 1}",
                     "available": available,
                     "cooling_down": cooling_down,
                 }

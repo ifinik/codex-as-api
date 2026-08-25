@@ -92,8 +92,8 @@ def _looks_like_windows_path(segment: str) -> bool:
 def _split_auth_path_segment(segment: str) -> list[str]:
     if _looks_like_windows_path(segment):
         return [segment]
-    if ":" in segment:
-        return [part.strip() for part in segment.split(":") if part.strip()]
+    if os.pathsep in segment:
+        return [part.strip() for part in segment.split(os.pathsep) if part.strip()]
     return [segment]
 
 
