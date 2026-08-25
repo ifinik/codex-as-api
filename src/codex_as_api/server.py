@@ -367,14 +367,23 @@ try:
     async def _shutdown_background_refresh() -> None:
         _stop_background_refresh()
 
-    # Inbound shared-secret auth (optional):
-    # CODEX_AS_API_API_KEY — shared secret; empty/unset disables auth
+    # Inbound shared-secret auth (optional for API; required for metrics):
+    # CODEX_AS_API_API_KEY — shared secret for API routes and /status; empty/unset disables API auth
+    # CODEX_AS_API_METRICS_TOKEN — shared secret for /metrics and /metrics.json; empty/unset rejects
     # CODEX_AS_API_API_KEY_HEADER — custom header name (default X-Api-Key)
     _INBOUND_API_KEY_ENV = "CODEX_AS_API_API_KEY"
+    _INBOUND_METRICS_TOKEN_ENV = "CODEX_AS_API_METRICS_TOKEN"
     _INBOUND_API_KEY_HEADER_ENV = "CODEX_AS_API_API_KEY_HEADER"
     _DEFAULT_INBOUND_API_KEY_HEADER = "X-Api-Key"
     _WWW_AUTHENTICATE_BEARER = "Bearer"
     _WWW_AUTHENTICATE_BASIC = 'Basic realm="codex-as-api"'
+    _METRICS_PATHS = {"/metrics", "/metrics.json"}
+
+    def _configured_secret(env_name: str) -> str | None:
+        configured = os.getenv(env_name)
+        if configured is None or not configured.strip():
+            return None
+        return configured.strip()
 
     def _basic_auth_password_matches(credentials_b64: str, secret_bytes: bytes) -> bool:
         try:
@@ -390,6 +399,28 @@ try:
             return False
         return hmac.compare_digest(password.encode("utf-8"), secret_bytes)
 
+    def _request_matches_secret(request: Request, secret: str) -> bool:
+        secret_bytes = secret.encode("utf-8")
+        api_key_header = _env_str(_INBOUND_API_KEY_HEADER_ENV, _DEFAULT_INBOUND_API_KEY_HEADER)
+
+        authorization = request.headers.get("authorization")
+        if authorization is not None:
+            scheme, _, credentials = authorization.partition(" ")
+            scheme_lower = scheme.lower()
+            if scheme_lower == "bearer" and credentials and hmac.compare_digest(
+                credentials.encode("utf-8"), secret_bytes
+            ):
+                return True
+            if scheme_lower == "basic" and credentials and _basic_auth_password_matches(
+                credentials.strip(), secret_bytes
+            ):
+                return True
+
+        header_value = request.headers.get(api_key_header)
+        if header_value is not None and hmac.compare_digest(header_value.encode("utf-8"), secret_bytes):
+            return True
+        return False
+
     def _unauthorized_response() -> JSONResponse:
         response = JSONResponse(
             status_code=401,
@@ -403,31 +434,18 @@ try:
     async def _inbound_api_key_auth(request: Request, call_next):
         if request.url.path == "/health":
             return await call_next(request)
-        configured_secret = os.getenv(_INBOUND_API_KEY_ENV)
-        if configured_secret is None or not configured_secret.strip():
+
+        if request.url.path in _METRICS_PATHS:
+            metrics_secret = _configured_secret(_INBOUND_METRICS_TOKEN_ENV)
+            if metrics_secret is None or not _request_matches_secret(request, metrics_secret):
+                return _unauthorized_response()
             return await call_next(request)
 
-        secret = configured_secret.strip()
-        secret_bytes = secret.encode("utf-8")
-        api_key_header = _env_str(_INBOUND_API_KEY_HEADER_ENV, _DEFAULT_INBOUND_API_KEY_HEADER)
-
-        authorization = request.headers.get("authorization")
-        if authorization is not None:
-            scheme, _, credentials = authorization.partition(" ")
-            scheme_lower = scheme.lower()
-            if scheme_lower == "bearer" and credentials and hmac.compare_digest(
-                credentials.encode("utf-8"), secret_bytes
-            ):
-                return await call_next(request)
-            if scheme_lower == "basic" and credentials and _basic_auth_password_matches(
-                credentials.strip(), secret_bytes
-            ):
-                return await call_next(request)
-
-        header_value = request.headers.get(api_key_header)
-        if header_value is not None and hmac.compare_digest(header_value.encode("utf-8"), secret_bytes):
+        configured_secret = _configured_secret(_INBOUND_API_KEY_ENV)
+        if configured_secret is None:
             return await call_next(request)
-
+        if _request_matches_secret(request, configured_secret):
+            return await call_next(request)
         return _unauthorized_response()
 
     def _coarse_route(path: str) -> str:

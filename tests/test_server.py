@@ -170,6 +170,7 @@ def _isolate_responses_lite_mode(monkeypatch):
 def _clear_inbound_api_key(monkeypatch):
     monkeypatch.delenv("CODEX_AS_API_API_KEY", raising=False)
     monkeypatch.delenv("CODEX_AS_API_API_KEY_HEADER", raising=False)
+    monkeypatch.delenv("CODEX_AS_API_METRICS_TOKEN", raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -301,14 +302,15 @@ def test_health_probe_result_is_cached(client, monkeypatch):
     assert calls == 1
 
 
-def test_metrics_exposes_operational_state_without_secrets(client, auth_json_factory):
+def test_metrics_exposes_operational_state_without_secrets(client, auth_json_factory, monkeypatch):
     import codex_as_api.server as server_mod
 
     secret_path = auth_json_factory()
     server_mod._reset_health_cache()
     assert client.get("/health").status_code == 200
-    first = client.get("/metrics")
-    second = client.get("/metrics")
+    headers = _metrics_auth_headers(monkeypatch)
+    first = client.get("/metrics", headers=headers)
+    second = client.get("/metrics", headers=headers)
 
     assert first.status_code == 200
     assert first.headers["content-type"].startswith("text/plain; version=0.0.4")
@@ -334,7 +336,7 @@ def test_metrics_exposes_operational_state_without_secrets(client, auth_json_fac
     assert "access-token" not in second.text
     assert "refresh-token" not in second.text
 
-    json_metrics = client.get("/metrics.json")
+    json_metrics = client.get("/metrics.json", headers=headers)
     assert json_metrics.status_code == 200
     body = json_metrics.json()
     assert body["accounts_configured"] >= 1
@@ -343,7 +345,10 @@ def test_metrics_exposes_operational_state_without_secrets(client, auth_json_fac
     assert body["inbound_auth_enabled"] is False
     assert str(secret_path) not in json_metrics.text
 
-    accepted = client.get("/metrics", headers={"Accept": "application/json"})
+    accepted = client.get(
+        "/metrics",
+        headers={**headers, "Accept": "application/json"},
+    )
     assert accepted.status_code == 200
     assert accepted.json()["version"] == body["version"]
 
@@ -353,11 +358,17 @@ def test_metrics_exposes_operational_state_without_secrets(client, auth_json_fac
 # ---------------------------------------------------------------------------
 
 _TEST_API_SECRET = "test-secret-value"
+_TEST_METRICS_TOKEN = "test-metrics-token"
 
 
 def _basic_auth_header(username: str, password: str) -> dict[str, str]:
     token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
     return {"Authorization": f"Basic {token}"}
+
+
+def _metrics_auth_headers(monkeypatch, token: str = _TEST_METRICS_TOKEN) -> dict[str, str]:
+    monkeypatch.setenv("CODEX_AS_API_METRICS_TOKEN", token)
+    return {"Authorization": f"Bearer {token}"}
 
 
 class TestInboundApiKeyAuth:
@@ -386,11 +397,40 @@ class TestInboundApiKeyAuth:
         assert metrics.status_code == 401
         assert client.get("/metrics.json").status_code == 401
 
+    def test_metrics_requires_dedicated_token_even_when_api_key_unset(self, client):
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.content == b""
+        assert client.get("/metrics").status_code == 401
+        assert client.get("/metrics.json").status_code == 401
+
+    def test_metrics_rejects_api_key_and_api_rejects_metrics_token(self, client, monkeypatch):
+        monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
+        monkeypatch.setenv("CODEX_AS_API_METRICS_TOKEN", _TEST_METRICS_TOKEN)
+
+        assert client.get("/health").status_code == 200
+        assert client.get("/metrics", headers={"Authorization": f"Bearer {_TEST_API_SECRET}"}).status_code == 401
+        assert client.get("/metrics.json", headers={"X-Api-Key": _TEST_API_SECRET}).status_code == 401
+
+        chat = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {_TEST_METRICS_TOKEN}"},
+            json={"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert chat.status_code == 401
+        assert client.get("/status", headers={"Authorization": f"Bearer {_TEST_METRICS_TOKEN}"}).status_code == 401
+
+        metrics = client.get("/metrics", headers={"Authorization": f"Bearer {_TEST_METRICS_TOKEN}"})
+        assert metrics.status_code == 200
+        assert _TEST_METRICS_TOKEN not in metrics.text
+        assert _TEST_API_SECRET not in metrics.text
+
     def test_metrics_accepts_bearer_and_omits_secrets(self, client, monkeypatch, auth_json_factory):
         monkeypatch.setenv("CODEX_AS_API_API_KEY", _TEST_API_SECRET)
         secret_path = auth_json_factory()
+        headers = _metrics_auth_headers(monkeypatch)
 
-        metrics = client.get("/metrics", headers={"Authorization": f"Bearer {_TEST_API_SECRET}"})
+        metrics = client.get("/metrics", headers=headers)
         assert metrics.status_code == 200
         assert metrics.headers["content-type"].startswith("text/plain; version=0.0.4")
         assert "codex_as_api_inbound_auth_enabled 1" in metrics.text
@@ -398,19 +438,18 @@ class TestInboundApiKeyAuth:
         assert 'account="account-1"' in metrics.text
         assert str(secret_path) not in metrics.text
         assert _TEST_API_SECRET not in metrics.text
+        assert _TEST_METRICS_TOKEN not in metrics.text
         assert "access-token" not in metrics.text
         assert "refresh-token" not in metrics.text
 
-        payload = client.get(
-            "/metrics.json",
-            headers={"Authorization": f"Bearer {_TEST_API_SECRET}"},
-        )
+        payload = client.get("/metrics.json", headers=headers)
         assert payload.status_code == 200
         body = payload.json()
         assert body["inbound_auth_enabled"] is True
         assert body["accounts"][0]["id"] == "account-1"
         assert "path" not in body["accounts"][0]
         assert _TEST_API_SECRET not in payload.text
+        assert _TEST_METRICS_TOKEN not in payload.text
         assert str(secret_path) not in payload.text
 
     def test_auth_accepts_basic_password(self, client, monkeypatch):
@@ -588,7 +627,7 @@ def test_metrics_uses_sol_catalog_context_compaction_and_effort(client, monkeypa
         CodexConfig(codex_home="/tmp/codex", config_path="/tmp/codex/config.toml"),
     )
 
-    response = client.get("/metrics")
+    response = client.get("/metrics", headers=_metrics_auth_headers(monkeypatch))
 
     assert response.status_code == 200
     assert "codex_as_api_context_window_tokens 272000" in response.text
@@ -612,7 +651,7 @@ def test_metrics_clamps_config_overrides_to_catalog_limits_without_wire_normaliz
         ),
     )
 
-    response = client.get("/metrics")
+    response = client.get("/metrics", headers=_metrics_auth_headers(monkeypatch))
 
     assert response.status_code == 200
     assert "codex_as_api_context_window_tokens 272000" in response.text
@@ -630,7 +669,7 @@ def test_metrics_unknown_model_keeps_legacy_context_fallback(client, monkeypatch
         CodexConfig(codex_home="/tmp/codex", config_path="/tmp/codex/config.toml"),
     )
 
-    response = client.get("/metrics")
+    response = client.get("/metrics", headers=_metrics_auth_headers(monkeypatch))
 
     assert response.status_code == 200
     assert "codex_as_api_context_window_tokens 200000" in response.text
@@ -652,7 +691,7 @@ def test_metrics_clamps_unknown_model_compact_override_to_fallback_context(clien
         ),
     )
 
-    response = client.get("/metrics")
+    response = client.get("/metrics", headers=_metrics_auth_headers(monkeypatch))
 
     assert response.status_code == 200
     assert "codex_as_api_auto_compact_token_limit_tokens 180000" in response.text

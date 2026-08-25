@@ -144,17 +144,19 @@ Python implementation only; TypeScript and Rust do not yet provide parity.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CODEX_AS_API_AUTH_PATHS` | unset | Comma-separated OAuth credential paths. Commas are portable, including for Windows drive paths. A single legacy `os.pathsep`-separated value is also accepted when it is unambiguous. |
-| `CODEX_AS_API_API_KEY` | unset | Optional shared secret protecting API routes, `/status`, and `/metrics`. |
-| `CODEX_AS_API_API_KEY_HEADER` | `X-Api-Key` | Configured inbound secret header name. |
+| `CODEX_AS_API_API_KEY` | unset | Optional shared secret protecting API routes and `/status`. Does not unlock `/metrics`. |
+| `CODEX_AS_API_METRICS_TOKEN` | unset | Required shared secret for `/metrics` and `/metrics.json`. Unset or empty rejects those routes with 401. Does not unlock API routes. |
+| `CODEX_AS_API_API_KEY_HEADER` | `X-Api-Key` | Configured inbound secret header name (used for both API key and metrics token). |
 | `CODEX_AS_API_PIN_TTL` | `7200` | Sliding conversation-to-account pin lifetime in seconds; `0` disables pins. |
 | `CODEX_AS_API_RATE_LIMIT_COOLDOWN` | `900` | Account cooldown after upstream HTTP 429 or 529, in seconds. |
 | `CODEX_AS_API_REFRESH_ALL_INTERVAL` | `240` | Background credential refresh interval in seconds; `0` disables it. |
 | `CODEX_AS_API_HEALTH_CACHE_TTL` | `15` | Cached public health result lifetime in seconds; `0` probes on every request. |
 | `CODEX_AS_API_HEALTH_PROBE_TIMEOUT` | `3` | Upstream health connectivity-probe timeout in seconds. |
 
-When `CODEX_AS_API_API_KEY` is set, clients may authenticate with
+When `CODEX_AS_API_API_KEY` is set, API clients may authenticate with
 `Authorization: Bearer <key>`, HTTP Basic authentication (the password is the
-key), or the configured API-key header. Keys in URL path segments are not
+key), or the configured API-key header. Metrics clients use the same patterns
+against `CODEX_AS_API_METRICS_TOKEN`. Keys in URL path segments are not
 accepted because URLs commonly appear in logs, history, and referrers.
 
 The pool uses `prompt_cache_key` as its sticky conversation key, falling back
@@ -178,8 +180,9 @@ host proves reachability. Missing usable tokens or DNS, connect, TLS, or
 timeout failures return HTTP 503 with an empty body. Results are cached for 15
 seconds by default. Detailed diagnostics are available from Prometheus-format
 `GET /metrics` (JSON at `GET /metrics.json` or `Accept: application/json`),
-which is protected whenever inbound authentication is enabled. Metrics use
-synthetic account IDs and never expose tokens or credential paths.
+which always requires `CODEX_AS_API_METRICS_TOKEN` and never falls back to the
+API key. Metrics use synthetic account IDs and never expose tokens or
+credential paths.
 `GET /status` remains available as the protected human-readable view.
 
 The server also reads root-level Codex CLI settings from `~/.codex/config.toml`:
@@ -193,7 +196,7 @@ model_context_window = 272000
 model_auto_compact_token_limit = 244800
 ```
 
-`CODEX_AS_API_MODEL` overrides the Codex config model. A request-level `reasoning_effort` overrides `model_reasoning_effort`; when both are omitted, known models use the Codex catalog default. The effective model, reasoning setting, and context settings are exposed from protected `/metrics`; context settings are also returned by Anthropic token-count responses.
+`CODEX_AS_API_MODEL` overrides the Codex config model. A request-level `reasoning_effort` overrides `model_reasoning_effort`; when both are omitted, known models use the Codex catalog default. The effective model, reasoning setting, and context settings are exposed from token-protected `/metrics`; context settings are also returned by Anthropic token-count responses.
 
 ### Supported Models
 
@@ -440,9 +443,11 @@ cooldowns, last error class/status, sticky pins, rate-limit and refresh
 intervals, coarse HTTP request counts, upstream attempts/errors,
 refresh/failover/repin activity, health-probe state including last success
 time, and background refresh state. JSON is available at `/metrics.json` or
-by sending `Accept: application/json` to `/metrics`. It is protected by the
-same Bearer, Basic, or configured-header authentication as API routes
-whenever `CODEX_AS_API_API_KEY` is set. Credential paths, tokens,
+by sending `Accept: application/json` to `/metrics`. It requires
+`CODEX_AS_API_METRICS_TOKEN` via Bearer, Basic, or the configured header.
+The API key does not grant metrics access, and the metrics token does not
+grant API access. Unset or empty `CODEX_AS_API_METRICS_TOKEN` returns 401.
+Credential paths, tokens,
 conversation IDs, and exception text are never exported.
 
 ## Codex-Specific Features

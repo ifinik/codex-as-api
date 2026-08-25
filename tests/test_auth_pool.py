@@ -347,9 +347,13 @@ def test_metrics_reports_synthetic_auth_accounts_without_paths(
     pool = AuthPool([first, second])
     monkeypatch.setattr(server_mod, "_auth_pool", pool)
     server_mod._reset_health_cache()
+    monkeypatch.setenv("CODEX_AS_API_METRICS_TOKEN", "test-metrics-token")
 
     with TestClient(server_mod.app, raise_server_exceptions=False) as test_client:
-        response = test_client.get("/metrics")
+        response = test_client.get(
+            "/metrics",
+            headers={"Authorization": "Bearer test-metrics-token"},
+        )
     assert response.status_code == 200
     assert "codex_as_api_accounts_configured 2" in response.text
     assert 'account="account-1"' in response.text
