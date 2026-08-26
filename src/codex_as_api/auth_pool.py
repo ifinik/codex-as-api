@@ -131,11 +131,19 @@ class AuthPool:
             self._rate_limits[resolved] = (time.monotonic(), error_class, error_status)
 
     def first_available_path(self) -> pathlib.Path | None:
+        available = self.available_paths()
+        return available[0] if available else None
+
+    def available_paths(self) -> list[pathlib.Path]:
         with self._lock:
-            for path in self._paths:
-                if self._is_available_unlocked(path):
-                    return path
-        return None
+            return [path for path in self._paths if self._is_available_unlocked(path)]
+
+    def account_id(self, path: pathlib.Path | str) -> str:
+        resolved = pathlib.Path(path).expanduser()
+        for index, candidate in enumerate(self._paths):
+            if candidate == resolved:
+                return f"account-{index + 1}"
+        return "account-unknown"
 
     def mark_success(self, path: pathlib.Path | str) -> None:
         resolved = pathlib.Path(path).expanduser()

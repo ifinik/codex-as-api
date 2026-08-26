@@ -120,6 +120,10 @@ def recording_backend() -> Iterator[RecordingBackend]:
             self.end_headers()
             self.wfile.write(encoded)
 
+        def do_HEAD(self) -> None:  # noqa: N802 - stdlib handler API
+            self.send_response(200)
+            self.end_headers()
+
         def log_message(self, _format: str, *args: object) -> None:
             del args
 
@@ -194,8 +198,8 @@ def test_health_returns_503_without_locally_usable_auth(client, monkeypatch, tmp
     monkeypatch.setattr(server_mod, "_auth_pool", server_mod.AuthPool([tmp_path / "missing.json"]))
     monkeypatch.setattr(
         server_mod,
-        "_probe_upstream_reachable",
-        lambda: pytest.fail("health must not probe upstream without local auth"),
+        "_probe_account",
+        lambda _path: pytest.fail("health must not probe upstream without local auth"),
     )
     server_mod._reset_health_cache()
 
@@ -207,20 +211,43 @@ def test_health_returns_503_without_locally_usable_auth(client, monkeypatch, tmp
     assert str(tmp_path) not in response.text
 
 
-def test_health_treats_any_upstream_http_response_as_reachable(client, monkeypatch):
+@pytest.mark.parametrize("status", [401, 405, 429, 500])
+def test_health_treats_non_200_upstream_http_as_unhealthy(client, monkeypatch, status):
     import codex_as_api.server as server_mod
 
     def http_error(_request, timeout=None):
         del timeout
         raise urllib.error.HTTPError(
             "https://example.test/responses",
-            405,
-            "method not allowed",
+            status,
+            "upstream error",
             {},
             io.BytesIO(),
         )
 
     monkeypatch.setattr(server_mod.urllib.request, "urlopen", http_error)
+    server_mod._reset_health_cache()
+
+    response = client.get("/health")
+
+    assert response.status_code == 503
+    assert response.content == b""
+
+
+def test_health_treats_http_200_as_reachable(client, monkeypatch):
+    import codex_as_api.server as server_mod
+
+    class _Ok:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def getcode(self):
+            return 200
+
+    monkeypatch.setattr(server_mod.urllib.request, "urlopen", lambda *_args, **_kwargs: _Ok())
     server_mod._reset_health_cache()
 
     response = client.get("/health")
@@ -240,6 +267,9 @@ def test_health_probe_uses_live_token_against_codex_responses(client, monkeypatc
 
         def __exit__(self, *args):
             return False
+
+        def getcode(self):
+            return 200
 
         def read(self):
             return b""
@@ -283,23 +313,143 @@ def test_health_returns_503_on_connectivity_failure(client, monkeypatch, failure
     assert response.text == ""
 
 
-def test_health_probe_result_is_cached(client, monkeypatch):
+def test_health_skips_recently_pinged_account(client, monkeypatch):
     import codex_as_api.server as server_mod
 
-    calls = 0
+    calls: list[object] = []
 
-    def reachable():
-        nonlocal calls
-        calls += 1
-        return True
+    def probe(path):
+        calls.append(path)
+        return True, 200
 
-    monkeypatch.setenv("CODEX_AS_API_HEALTH_CACHE_TTL", "30")
-    monkeypatch.setattr(server_mod, "_probe_upstream_reachable", reachable)
+    monkeypatch.setenv("CODEX_AS_API_HEALTH_PING_TTL", "300")
+    monkeypatch.setattr(server_mod, "_probe_account", probe)
     server_mod._reset_health_cache()
 
     assert client.get("/health").status_code == 200
     assert client.get("/health").status_code == 200
-    assert calls == 1
+    assert len(calls) == 1
+
+
+def test_health_pings_one_account_and_rotates(
+    client, monkeypatch, auth_json_factory, recording_backend, tmp_path, make_jwt
+):
+    import json
+
+    import codex_as_api.server as server_mod
+
+    first = auth_json_factory()
+    second = tmp_path / "auth-two.json"
+    claims = {"https://api.openai.com/auth": {"chatgpt_account_id": "acc-2"}}
+    second.write_text(
+        json.dumps(
+            {
+                "tokens": {
+                    "access_token": make_jwt({"exp": 9999999999, **claims}),
+                    "refresh_token": "refresh-2",
+                    "id_token": make_jwt(claims),
+                }
+            }
+        )
+    )
+    pool = server_mod.AuthPool([first, second])
+    monkeypatch.setattr(server_mod, "_auth_pool", pool)
+    monkeypatch.setattr(
+        server_mod,
+        "_provider",
+        ChatGPTOAuthProvider(
+            base_url=recording_backend.base_url,
+            auth_json_path=str(first),
+            auth_json_paths=[str(first), str(second)],
+            auth_pool=pool,
+            timeout=2,
+        ),
+    )
+    clock = {"mono": 1_000.0, "wall": 1_700_000_000.0}
+    monkeypatch.setattr(server_mod.time, "monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(server_mod.time, "time", lambda: clock["wall"])
+    monkeypatch.setenv("CODEX_AS_API_HEALTH_PING_TTL", "300")
+
+    probed: list[str] = []
+
+    def probe(path):
+        probed.append(pool.account_id(path))
+        return True, 200
+
+    monkeypatch.setattr(server_mod, "_probe_account", probe)
+    server_mod._reset_health_cache()
+
+    test_client = client
+    assert test_client.get("/health").status_code == 200
+    assert probed == ["account-1"]
+    assert test_client.get("/health").status_code == 200
+    assert probed == ["account-1", "account-2"]
+    assert test_client.get("/health").status_code == 200
+    assert probed == ["account-1", "account-2"]
+
+    clock["mono"] += 300
+    clock["wall"] += 300
+    assert test_client.get("/health").status_code == 200
+    assert probed == ["account-1", "account-2", "account-1"]
+
+    headers = _metrics_auth_headers(monkeypatch)
+    metrics = test_client.get("/metrics", headers=headers)
+    assert "codex_as_api_health_ping_ttl_seconds 300" in metrics.text
+    assert 'codex_as_api_health_last_pinged_account_info{account="account-1"} 1' in metrics.text
+    assert 'codex_as_api_health_ping_last_status{account="account-1"} 200' in metrics.text
+    assert 'codex_as_api_health_ping_next_eligible_seconds{account="account-1"}' in metrics.text
+    assert str(first) not in metrics.text
+    assert str(second) not in metrics.text
+    body = test_client.get("/metrics.json", headers=headers).json()
+    assert body["health"]["last_pinged_account"] == "account-1"
+    assert body["health"]["last_status"] == 200
+    assert {entry["id"] for entry in body["health"]["accounts"]} == {"account-1", "account-2"}
+
+
+def test_health_cached_200_keeps_service_healthy_while_later_ping_fails(
+    client, monkeypatch, auth_json_factory, recording_backend, tmp_path, make_jwt
+):
+    import json
+
+    import codex_as_api.server as server_mod
+
+    first = auth_json_factory()
+    second = tmp_path / "auth-two.json"
+    claims = {"https://api.openai.com/auth": {"chatgpt_account_id": "acc-2"}}
+    second.write_text(
+        json.dumps(
+            {
+                "tokens": {
+                    "access_token": make_jwt({"exp": 9999999999, **claims}),
+                    "refresh_token": "refresh-2",
+                    "id_token": make_jwt(claims),
+                }
+            }
+        )
+    )
+    pool = server_mod.AuthPool([first, second])
+    monkeypatch.setattr(server_mod, "_auth_pool", pool)
+    monkeypatch.setattr(
+        server_mod,
+        "_provider",
+        ChatGPTOAuthProvider(
+            base_url=recording_backend.base_url,
+            auth_json_paths=[str(first), str(second)],
+            auth_pool=pool,
+            timeout=2,
+        ),
+    )
+    results = [(True, 200), (False, 401)]
+
+    def probe(_path):
+        return results.pop(0)
+
+    monkeypatch.setattr(server_mod, "_probe_account", probe)
+    server_mod._reset_health_cache()
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/health").status_code == 200
+    assert results == []
 
 
 def test_metrics_exposes_operational_state_without_secrets(client, auth_json_factory, monkeypatch):
@@ -329,6 +479,9 @@ def test_metrics_exposes_operational_state_without_secrets(client, auth_json_fac
         "codex_as_api_rate_limit_cooldown_seconds",
         "codex_as_api_refresh_interval_seconds",
         "codex_as_api_health_last_success_timestamp_seconds",
+        "codex_as_api_health_ping_ttl_seconds",
+        "codex_as_api_health_last_pinged_account_info",
+        "codex_as_api_health_last_200_age_seconds",
     ]
     assert all(metric in first.text for metric in required)
     assert 'route="metrics",status="200"} 2' in second.text
@@ -342,6 +495,8 @@ def test_metrics_exposes_operational_state_without_secrets(client, auth_json_fac
     assert body["accounts_configured"] >= 1
     assert body["health"]["reachable"] is True
     assert body["health"]["last_success_at"] is not None
+    assert body["health"]["last_pinged_account"] == "account-1"
+    assert body["health"]["last_status"] == 200
     assert body["inbound_auth_enabled"] is False
     assert str(secret_path) not in json_metrics.text
 
@@ -2885,7 +3040,7 @@ def test_anthropic_stream_does_not_block_concurrent_claude_code_requests(monkeyp
             }
 
     monkeypatch.setattr(server_mod, "_provider", GatedProvider())
-    monkeypatch.setattr(server_mod, "_probe_upstream_reachable", lambda: True)
+    monkeypatch.setattr(server_mod, "_cached_health_check", lambda: True)
     server_mod._reset_health_cache()
     stream_result: dict[str, Any] = {}
     health_result: dict[str, Any] = {}

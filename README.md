@@ -150,7 +150,8 @@ Python implementation only; TypeScript and Rust do not yet provide parity.
 | `CODEX_AS_API_PIN_TTL` | `7200` | Sliding conversation-to-account pin lifetime in seconds; `0` disables pins. |
 | `CODEX_AS_API_RATE_LIMIT_COOLDOWN` | `900` | Account cooldown after upstream HTTP 429 or 529, in seconds. |
 | `CODEX_AS_API_REFRESH_ALL_INTERVAL` | `240` | Background credential refresh interval in seconds; `0` disables it. |
-| `CODEX_AS_API_HEALTH_CACHE_TTL` | `15` | Cached public health result lifetime in seconds; `0` probes on every request. |
+| `CODEX_AS_API_HEALTH_CACHE_TTL` | `15` | Unused by the current health algorithm; retained for metrics/compat. Per-account ping memory is `CODEX_AS_API_HEALTH_PING_TTL`. |
+| `CODEX_AS_API_HEALTH_PING_TTL` | `300` | In-memory per-account health ping cooldown in seconds. After a ping (success or failure), that account is not probed again until this TTL elapses. `0` makes every live account eligible every evaluation. |
 | `CODEX_AS_API_HEALTH_PROBE_TIMEOUT` | `3` | Upstream health connectivity-probe timeout in seconds. |
 
 When `CODEX_AS_API_API_KEY` is set, API clients may authenticate with
@@ -174,11 +175,15 @@ Python implementation.
 
 `GET /health` is intentionally unauthenticated for load balancers. It returns
 HTTP 200 with an empty body when at least one credential is locally usable and
-a bounded, non-generative `HEAD` probe to the Codex `/responses` endpoint
-succeeds using a live ChatGPT OAuth token. Any HTTP status from that upstream
-host proves reachability. Missing usable tokens or DNS, connect, TLS, or
-timeout failures return HTTP 503 with an empty body. Results are cached for 15
-seconds by default. Detailed diagnostics are available from Prometheus-format
+the in-memory connectivity picture is healthy: a `HEAD` probe to Codex
+`/responses` counts as success only on HTTP 200. Each health evaluation pings
+at most one live account, then remembers that visit for 5 minutes
+(`CODEX_AS_API_HEALTH_PING_TTL`, default 300s). Other HTTP statuses, DNS,
+connect, TLS, and timeout failures are recorded as failed pings. If every
+live account was pinged recently, `/health` reuses that cache: 200 if any
+recent ping was HTTP 200, otherwise 503. Missing usable tokens also return
+HTTP 503 with an empty body. Detailed diagnostics are available from
+Prometheus-format
 `GET /metrics` (JSON at `GET /metrics.json` or `Accept: application/json`),
 which always requires `CODEX_AS_API_METRICS_TOKEN` and never falls back to the
 API key. Metrics use synthetic account IDs and never expose tokens or
@@ -423,12 +428,13 @@ curl http://localhost:18080/v1/compact \
 ### `GET /health`
 
 Unauthenticated probe-safe health check. It requires at least one locally
-usable ChatGPT OAuth credential and cached reachability of the configured
-ChatGPT/Codex upstream. The probe sends `HEAD` to `{base_url}/responses`
-(default `https://chatgpt.com/backend-api/codex/responses`) with a live
-access token, consumes no model tokens, and treats every HTTP response as
-reachable. Success is HTTP 200 with an empty body; failure is HTTP 503 with
-an empty body. No account, model, path, or token details are returned.
+usable ChatGPT OAuth credential. Connectivity is amortized: each request
+pings at most one live account with `HEAD {base_url}/responses`, treats only
+HTTP 200 as success, and skips that account for `CODEX_AS_API_HEALTH_PING_TTL`
+seconds (default 300). Cached recent HTTP 200 from any account keeps `/health`
+at 200 while a live token exists. Success is HTTP 200 with an empty body;
+failure is HTTP 503 with an empty body. No account, model, path, or token
+details are returned.
 
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:18080/health
@@ -442,7 +448,8 @@ inbound-auth enabled (not the key), synthetic per-account availability and
 cooldowns, last error class/status, sticky pins, rate-limit and refresh
 intervals, coarse HTTP request counts, upstream attempts/errors,
 refresh/failover/repin activity, health-probe state including last success
-time, and background refresh state. JSON is available at `/metrics.json` or
+time, per-account ping cache (synthetic account id, last status, last ping
+age, next-eligible delay, last HTTP 200 age), and background refresh state. JSON is available at `/metrics.json` or
 by sending `Accept: application/json` to `/metrics`. It requires
 `CODEX_AS_API_METRICS_TOKEN` via Bearer, Basic, or the configured header.
 The API key does not grant metrics access, and the metrics token does not

@@ -136,6 +136,8 @@ class MetricsRegistry:
         refresh_interval_seconds: int = 0,
         health_cache_ttl_seconds: int = 0,
         health_probe_timeout_seconds: int = 0,
+        health_ping_ttl_seconds: int = 0,
+        health_pings: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         with self._lock:
@@ -182,6 +184,8 @@ class MetricsRegistry:
             "refresh_interval_seconds": refresh_interval_seconds,
             "health_cache_ttl_seconds": health_cache_ttl_seconds,
             "health_probe_timeout_seconds": health_probe_timeout_seconds,
+            "health_ping_ttl_seconds": health_ping_ttl_seconds,
+            "health_pings": health_pings or {},
         }
 
     def render(self, **kwargs: Any) -> str:
@@ -237,6 +241,7 @@ class MetricsRegistry:
                 f"codex_as_api_refresh_interval_seconds {data['refresh_interval_seconds']}",
                 f"codex_as_api_health_cache_ttl_seconds {data['health_cache_ttl_seconds']}",
                 f"codex_as_api_health_probe_timeout_seconds {data['health_probe_timeout_seconds']}",
+                f"codex_as_api_health_ping_ttl_seconds {data['health_ping_ttl_seconds']}",
                 "# TYPE codex_as_api_http_requests_total counter",
             ]
         )
@@ -273,12 +278,46 @@ class MetricsRegistry:
                     if values["health_last_success_at"] is not None
                     else "-1"
                 ),
-                f"codex_as_api_health_last_success_timestamp_seconds "
+                "codex_as_api_health_last_success_timestamp_seconds "
                 + (
                     f"{values['health_last_success_at']:.3f}"
                     if values["health_last_success_at"] is not None
                     else "0"
                 ),
+            ]
+        )
+        ping_state = data["health_pings"]
+        last_pinged = ping_state.get("last_pinged_account")
+        last_status = ping_state.get("last_status")
+        last_200_age = ping_state.get("last_200_age_seconds")
+        lines.extend(
+            [
+                "codex_as_api_health_last_pinged_account_info"
+                + (_labels(account=last_pinged) if last_pinged else "")
+                + (" 1" if last_pinged else " 0"),
+                "codex_as_api_health_last_ping_status "
+                + (str(int(last_status)) if isinstance(last_status, int) else "0"),
+                "codex_as_api_health_last_200_age_seconds "
+                + (f"{float(last_200_age):.3f}" if last_200_age is not None else "-1"),
+            ]
+        )
+        for ping in ping_state.get("accounts") or []:
+            account_id = str(ping.get("id") or "account-unknown")
+            ping_status = ping.get("last_status")
+            lines.extend(
+                [
+                    f"codex_as_api_health_ping_ok{_labels(account=account_id)} "
+                    f"{int(bool(ping.get('last_ok')))}",
+                    f"codex_as_api_health_ping_last_status{_labels(account=account_id)} "
+                    f"{int(ping_status) if isinstance(ping_status, int) else 0}",
+                    f"codex_as_api_health_ping_last_age_seconds{_labels(account=account_id)} "
+                    f"{float(ping.get('last_ping_age_seconds') or 0.0):.3f}",
+                    f"codex_as_api_health_ping_next_eligible_seconds{_labels(account=account_id)} "
+                    f"{float(ping.get('next_eligible_in_seconds') or 0.0):.3f}",
+                ]
+            )
+        lines.extend(
+            [
                 f"codex_as_api_background_refresh_enabled {int(values['background_enabled'])}",
                 f"codex_as_api_background_refresh_running {int(values['background_running'])}",
                 f"codex_as_api_background_refresh_errors_total {values['background_errors']}",
@@ -327,6 +366,7 @@ class MetricsRegistry:
             "refresh_interval_seconds": data["refresh_interval_seconds"],
             "health_cache_ttl_seconds": data["health_cache_ttl_seconds"],
             "health_probe_timeout_seconds": data["health_probe_timeout_seconds"],
+            "health_ping_ttl_seconds": data["health_ping_ttl_seconds"],
             "http_requests": requests,
             "upstream": {
                 "attempts": values["upstream_attempts"],
@@ -356,6 +396,11 @@ class MetricsRegistry:
                     if values["health_last_success_at"] is not None
                     else None
                 ),
+                "ping_ttl_seconds": data["health_ping_ttl_seconds"],
+                "last_pinged_account": data["health_pings"].get("last_pinged_account"),
+                "last_status": data["health_pings"].get("last_status"),
+                "last_200_age_seconds": data["health_pings"].get("last_200_age_seconds"),
+                "accounts": data["health_pings"].get("accounts") or [],
             },
             "background_refresh": {
                 "enabled": bool(values["background_enabled"]),

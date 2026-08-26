@@ -8,12 +8,14 @@ import html
 import json
 import logging
 import os
+import pathlib
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, cast
 
@@ -55,8 +57,10 @@ AUTH_PATH = os.getenv("CODEX_AS_API_AUTH_PATH")
 REFRESH_ALL_INTERVAL_ENV = "CODEX_AS_API_REFRESH_ALL_INTERVAL"
 DEFAULT_REFRESH_ALL_INTERVAL = 240
 HEALTH_CACHE_TTL_ENV = "CODEX_AS_API_HEALTH_CACHE_TTL"
+HEALTH_PING_TTL_ENV = "CODEX_AS_API_HEALTH_PING_TTL"
 HEALTH_PROBE_TIMEOUT_ENV = "CODEX_AS_API_HEALTH_PROBE_TIMEOUT"
 DEFAULT_HEALTH_CACHE_TTL = 15
+DEFAULT_HEALTH_PING_TTL = 300
 DEFAULT_HEALTH_PROBE_TIMEOUT = 3
 CLAUDE_CODE_SESSION_HEADER = "x-claude-code-session-id"
 _CLAUDE_CACHE_KEY_NAMESPACE = "codex-as-api:claude-code-session:"
@@ -70,7 +74,19 @@ _refresh_stop = threading.Event()
 _health_cache_lock = threading.RLock()
 _health_cache_checked_at: float | None = None
 _health_cache_result = False
+_health_pings: dict[str, _HealthPing] = {}
+_health_last_pinged_key: str | None = None
+_health_rr_index = 0
 _logger = logging.getLogger("codex_as_api")
+
+
+@dataclass
+class _HealthPing:
+    account_id: str
+    ok: bool
+    status: int | None
+    pinged_at_wall: float
+    pinged_at_mono: float
 
 
 def _get_auth_pool() -> AuthPool:
@@ -137,27 +153,109 @@ def _inbound_auth_enabled() -> bool:
     return configured is not None and bool(configured.strip())
 
 
-def _probe_upstream_reachable() -> bool:
+def _health_ping_ttl() -> int:
+    return _env_int(HEALTH_PING_TTL_ENV, DEFAULT_HEALTH_PING_TTL)
+
+
+def _health_path_key(path: pathlib.Path) -> str:
+    return str(path.expanduser())
+
+
+def _health_ping_due(record: _HealthPing | None, *, now_mono: float, ttl: int) -> bool:
+    if record is None:
+        return True
+    if ttl <= 0:
+        return True
+    return now_mono - record.pinged_at_mono >= ttl
+
+
+def _select_due_health_path(
+    live_paths: list[pathlib.Path],
+    *,
+    now_mono: float,
+    ttl: int,
+) -> pathlib.Path | None:
+    global _health_rr_index
+    due = [
+        path
+        for path in live_paths
+        if _health_ping_due(_health_pings.get(_health_path_key(path)), now_mono=now_mono, ttl=ttl)
+    ]
+    if not due:
+        return None
+    start = _health_rr_index % len(live_paths)
+    rotated = live_paths[start:] + live_paths[:start]
+    for path in rotated:
+        if path not in due:
+            continue
+        _health_rr_index = (live_paths.index(path) + 1) % len(live_paths)
+        return path
+    return None
+
+
+def _recent_health_success(*, now_mono: float, ttl: int) -> bool:
+    for record in _health_pings.values():
+        if ttl > 0 and now_mono - record.pinged_at_mono >= ttl:
+            continue
+        if record.ok:
+            return True
+    return False
+
+
+def _health_ping_snapshot() -> dict[str, Any]:
+    ttl = _health_ping_ttl()
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    with _health_cache_lock:
+        last = _health_pings.get(_health_last_pinged_key) if _health_last_pinged_key else None
+        records = list(_health_pings.values())
+    accounts: list[dict[str, Any]] = []
+    for record in sorted(records, key=lambda item: item.account_id):
+        age_mono = max(0.0, now_mono - record.pinged_at_mono)
+        accounts.append(
+            {
+                "id": record.account_id,
+                "last_status": record.status,
+                "last_ok": record.ok,
+                "last_ping_at": record.pinged_at_wall,
+                "last_ping_age_seconds": max(0.0, now_wall - record.pinged_at_wall),
+                "next_eligible_in_seconds": 0.0 if ttl <= 0 else max(0.0, ttl - age_mono),
+            }
+        )
+    last_200_age: float | None = None
+    success_times = [record.pinged_at_wall for record in records if record.ok]
+    if success_times:
+        last_200_age = max(0.0, now_wall - max(success_times))
+    return {
+        "last_pinged_account": last.account_id if last is not None else None,
+        "last_status": last.status if last is not None else None,
+        "last_ok": last.ok if last is not None else None,
+        "last_200_age_seconds": last_200_age,
+        "accounts": accounts,
+    }
+
+
+def _probe_account(path: pathlib.Path) -> tuple[bool, int | None]:
     provider = _get_provider()
-    auth_path = _get_auth_pool().first_available_path()
     timeout = _env_int(HEALTH_PROBE_TIMEOUT_ENV, DEFAULT_HEALTH_PROBE_TIMEOUT)
     started = time.monotonic()
+    status: int | None = None
     reachable = False
     try:
-        if auth_path is None:
-            return False
-        token = token_for_request(auth_path)
-        headers = provider._headers(token, auth_json_path=str(auth_path))
+        token = token_for_request(path)
+        headers = provider._headers(token, auth_json_path=str(path))
         headers.pop("Content-Type", None)
         request = urllib.request.Request(
             f"{provider.base_url}/responses",
             headers=headers,
             method="HEAD",
         )
-        with urllib.request.urlopen(request, timeout=max(1, timeout)):
-            reachable = True
-    except urllib.error.HTTPError:
-        reachable = True
+        with urllib.request.urlopen(request, timeout=max(1, timeout)) as response:
+            status = int(response.getcode() or 0)
+            reachable = status == 200
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        reachable = status == 200
     except ChatGPTOAuthError:
         reachable = False
     except (OSError, urllib.error.URLError, TimeoutError):
@@ -167,32 +265,42 @@ def _probe_upstream_reachable() -> bool:
             reachable=reachable,
             latency_seconds=time.monotonic() - started,
         )
-    return reachable
+    return reachable, status
 
 
 def _cached_health_check() -> bool:
-    global _health_cache_checked_at, _health_cache_result
-    now = time.monotonic()
-    ttl = _env_int(HEALTH_CACHE_TTL_ENV, DEFAULT_HEALTH_CACHE_TTL)
+    global _health_last_pinged_key
+    ping_ttl = _health_ping_ttl()
     with _health_cache_lock:
-        if (
-            _health_cache_checked_at is not None
-            and ttl > 0
-            and now - _health_cache_checked_at < ttl
-        ):
-            return _health_cache_result
-        locally_available = _get_auth_pool().any_available()
-        result = locally_available and _probe_upstream_reachable()
-        _health_cache_checked_at = now
-        _health_cache_result = result
-        return result
+        pool = _get_auth_pool()
+        live_paths = pool.available_paths()
+        if not live_paths:
+            return False
+        now_mono = time.monotonic()
+        due_path = _select_due_health_path(live_paths, now_mono=now_mono, ttl=ping_ttl)
+        if due_path is not None:
+            ok, status = _probe_account(due_path)
+            key = _health_path_key(due_path)
+            _health_pings[key] = _HealthPing(
+                account_id=pool.account_id(due_path),
+                ok=ok,
+                status=status,
+                pinged_at_wall=time.time(),
+                pinged_at_mono=time.monotonic(),
+            )
+            _health_last_pinged_key = key
+            now_mono = time.monotonic()
+        return _recent_health_success(now_mono=now_mono, ttl=ping_ttl)
 
 
 def _reset_health_cache() -> None:
-    global _health_cache_checked_at, _health_cache_result
+    global _health_cache_checked_at, _health_cache_result, _health_last_pinged_key, _health_rr_index
     with _health_cache_lock:
         _health_cache_checked_at = None
         _health_cache_result = False
+        _health_pings.clear()
+        _health_last_pinged_key = None
+        _health_rr_index = 0
 
 
 def _is_context_window_error(exc: BaseException | str) -> bool:
@@ -417,9 +525,10 @@ try:
                 return True
 
         header_value = request.headers.get(api_key_header)
-        if header_value is not None and hmac.compare_digest(header_value.encode("utf-8"), secret_bytes):
-            return True
-        return False
+        return header_value is not None and hmac.compare_digest(
+            header_value.encode("utf-8"),
+            secret_bytes,
+        )
 
     def _unauthorized_response() -> JSONResponse:
         response = JSONResponse(
@@ -1070,6 +1179,8 @@ try:
             "refresh_interval_seconds": _env_int(REFRESH_ALL_INTERVAL_ENV, DEFAULT_REFRESH_ALL_INTERVAL),
             "health_cache_ttl_seconds": _env_int(HEALTH_CACHE_TTL_ENV, DEFAULT_HEALTH_CACHE_TTL),
             "health_probe_timeout_seconds": _env_int(HEALTH_PROBE_TIMEOUT_ENV, DEFAULT_HEALTH_PROBE_TIMEOUT),
+            "health_ping_ttl_seconds": _health_ping_ttl(),
+            "health_pings": _health_ping_snapshot(),
         }
 
     def _wants_metrics_json(request: Request) -> bool:
