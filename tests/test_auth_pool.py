@@ -18,13 +18,16 @@ from codex_as_api.auth_pool import FAILURE_COOLDOWN_SECONDS, AuthPool
 @pytest.fixture(autouse=True)
 def _disable_server_background_refresh(monkeypatch):
     monkeypatch.setenv("CODEX_AS_API_REFRESH_ALL_INTERVAL", "0")
+    monkeypatch.setenv("CODEX_AS_API_HEALTH_CACHE_TTL", "0")
     import codex_as_api.server as server_mod
 
     server_mod._stop_background_refresh()
+    server_mod._stop_background_health_pings()
     server_mod._auth_pool = None
     server_mod._provider = None
     yield
     server_mod._stop_background_refresh()
+    server_mod._stop_background_health_pings()
 
 
 def test_resolve_auth_paths_comma_separated(tmp_path, monkeypatch):
@@ -323,6 +326,40 @@ def test_background_refresh_starts_daemon_thread(monkeypatch, auth_json_factory)
         server_mod._stop_background_refresh()
 
 
+def test_background_health_ping_interval_zero_does_not_require_thread(monkeypatch):
+    from codex_as_api import server as server_mod
+
+    server_mod._health_ping_thread = None
+    server_mod._health_ping_stop.clear()
+    server_mod._start_background_health_pings(0)
+    assert server_mod._health_ping_thread is None
+
+
+def test_background_health_ping_starts_daemon_thread(monkeypatch, auth_json_factory):
+    from codex_as_api import server as server_mod
+
+    auth = auth_json_factory()
+    monkeypatch.setattr(server_mod, "resolve_auth_paths", lambda: [auth])
+    server_mod._stop_background_health_pings()
+    server_mod._auth_pool = None
+    server_mod._health_ping_thread = None
+    server_mod._health_ping_stop.clear()
+
+    pinged = threading.Event()
+
+    def fake_tick():
+        pinged.set()
+
+    monkeypatch.setattr(server_mod, "_background_health_ping_tick", fake_tick)
+    server_mod._start_background_health_pings(1)
+    try:
+        assert server_mod._health_ping_thread is not None
+        assert server_mod._health_ping_thread.daemon is True
+        assert pinged.wait(timeout=3)
+    finally:
+        server_mod._stop_background_health_pings()
+
+
 def test_metrics_reports_synthetic_auth_accounts_without_paths(
     auth_json_factory, monkeypatch, tmp_path, make_jwt
 ):
@@ -356,6 +393,8 @@ def test_metrics_reports_synthetic_auth_accounts_without_paths(
         )
     assert response.status_code == 200
     assert "codex_as_api_accounts_configured 2" in response.text
+    assert "codex_as_api_accounts_total 2" in response.text
+    assert "codex_as_api_accounts_live 2" in response.text
     assert 'account="account-1"' in response.text
     assert 'account="account-2"' in response.text
     assert "access_token" not in response.text

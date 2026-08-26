@@ -71,6 +71,8 @@ _provider: ChatGPTOAuthProvider | None = None
 _auth_pool: AuthPool | None = None
 _refresh_thread: threading.Thread | None = None
 _refresh_stop = threading.Event()
+_health_ping_thread: threading.Thread | None = None
+_health_ping_stop = threading.Event()
 _health_cache_lock = threading.RLock()
 _health_cache_checked_at: float | None = None
 _health_cache_result = False
@@ -148,6 +150,38 @@ def _stop_background_refresh() -> None:
     METRICS.configure_background_refresh(enabled=False, running=False)
 
 
+def _health_check_interval() -> int:
+    return _env_int(HEALTH_CACHE_TTL_ENV, DEFAULT_HEALTH_CACHE_TTL)
+
+
+def _start_background_health_pings(interval: int) -> None:
+    global _health_ping_thread
+    if interval <= 0:
+        return
+    if _health_ping_thread is not None:
+        return
+
+    def _loop() -> None:
+        while not _health_ping_stop.wait(interval):
+            try:
+                _background_health_ping_tick()
+            except Exception:
+                _logger.exception("background health ping failed")
+
+    _health_ping_thread = threading.Thread(target=_loop, name="codex-as-api-health-ping", daemon=True)
+    _health_ping_thread.start()
+
+
+def _stop_background_health_pings() -> None:
+    global _health_ping_thread
+    _health_ping_stop.set()
+    thread = _health_ping_thread
+    _health_ping_thread = None
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=2)
+    _health_ping_stop.clear()
+
+
 def _inbound_auth_enabled() -> bool:
     configured = os.getenv("CODEX_AS_API_API_KEY")
     return configured is not None and bool(configured.strip())
@@ -193,13 +227,21 @@ def _select_due_health_path(
     return None
 
 
-def _recent_health_success(*, now_mono: float, ttl: int) -> bool:
-    for record in _health_pings.values():
-        if ttl > 0 and now_mono - record.pinged_at_mono >= ttl:
-            continue
-        if record.ok:
-            return True
-    return False
+def _account_liveness() -> tuple[int, int]:
+    pool = _get_auth_pool()
+    paths = pool.paths
+    available = set(pool.available_paths())
+    with _health_cache_lock:
+        pings = dict(_health_pings)
+    live = 0
+    for path in paths:
+        record = pings.get(_health_path_key(path))
+        if record is None:
+            if path in available:
+                live += 1
+        elif record.ok:
+            live += 1
+    return len(paths), live
 
 
 def _health_ping_snapshot() -> dict[str, Any]:
@@ -226,7 +268,10 @@ def _health_ping_snapshot() -> dict[str, Any]:
     success_times = [record.pinged_at_wall for record in records if record.ok]
     if success_times:
         last_200_age = max(0.0, now_wall - max(success_times))
+    total, live = _account_liveness()
     return {
+        "accounts_total": total,
+        "accounts_live": live,
         "last_pinged_account": last.account_id if last is not None else None,
         "last_status": last.status if last is not None else None,
         "last_ok": last.ok if last is not None else None,
@@ -268,29 +313,42 @@ def _probe_account(path: pathlib.Path) -> tuple[bool, int | None]:
     return reachable, status
 
 
-def _cached_health_check() -> bool:
+def _record_health_ping(path: pathlib.Path, ok: bool, status: int | None) -> None:
     global _health_last_pinged_key
-    ping_ttl = _health_ping_ttl()
+    pool = _get_auth_pool()
+    key = _health_path_key(path)
     with _health_cache_lock:
-        pool = _get_auth_pool()
-        live_paths = pool.available_paths()
-        if not live_paths:
-            return False
-        now_mono = time.monotonic()
-        due_path = _select_due_health_path(live_paths, now_mono=now_mono, ttl=ping_ttl)
-        if due_path is not None:
-            ok, status = _probe_account(due_path)
-            key = _health_path_key(due_path)
-            _health_pings[key] = _HealthPing(
-                account_id=pool.account_id(due_path),
-                ok=ok,
-                status=status,
-                pinged_at_wall=time.time(),
-                pinged_at_mono=time.monotonic(),
-            )
-            _health_last_pinged_key = key
-            now_mono = time.monotonic()
-        return _recent_health_success(now_mono=now_mono, ttl=ping_ttl)
+        _health_pings[key] = _HealthPing(
+            account_id=pool.account_id(path),
+            ok=ok,
+            status=status,
+            pinged_at_wall=time.time(),
+            pinged_at_mono=time.monotonic(),
+        )
+        _health_last_pinged_key = key
+
+
+def _background_health_ping_tick() -> None:
+    ping_ttl = _health_ping_ttl()
+    pool = _get_auth_pool()
+    live_paths = pool.available_paths()
+    if not live_paths:
+        return
+    with _health_cache_lock:
+        due_path = _select_due_health_path(
+            live_paths,
+            now_mono=time.monotonic(),
+            ttl=ping_ttl,
+        )
+    if due_path is None:
+        return
+    ok, status = _probe_account(due_path)
+    _record_health_ping(due_path, ok, status)
+
+
+def _cached_health_check() -> bool:
+    _, live = _account_liveness()
+    return live > 0
 
 
 def _reset_health_cache() -> None:
@@ -470,10 +528,12 @@ try:
     async def _startup_background_refresh() -> None:
         interval = _env_int(REFRESH_ALL_INTERVAL_ENV, DEFAULT_REFRESH_ALL_INTERVAL)
         _start_background_refresh(interval)
+        _start_background_health_pings(_health_check_interval())
 
     @app.on_event("shutdown")
     async def _shutdown_background_refresh() -> None:
         _stop_background_refresh()
+        _stop_background_health_pings()
 
     # Inbound shared-secret auth (optional for API; required for metrics):
     # CODEX_AS_API_API_KEY — shared secret for API routes and /status; empty/unset disables API auth
@@ -1177,7 +1237,7 @@ try:
             "rate_limit_cooldown_seconds": pool.rate_limit_cooldown_seconds(),
             "failure_cooldown_seconds": pool.failure_cooldown_seconds(),
             "refresh_interval_seconds": _env_int(REFRESH_ALL_INTERVAL_ENV, DEFAULT_REFRESH_ALL_INTERVAL),
-            "health_cache_ttl_seconds": _env_int(HEALTH_CACHE_TTL_ENV, DEFAULT_HEALTH_CACHE_TTL),
+            "health_cache_ttl_seconds": _health_check_interval(),
             "health_probe_timeout_seconds": _env_int(HEALTH_PROBE_TIMEOUT_ENV, DEFAULT_HEALTH_PROBE_TIMEOUT),
             "health_ping_ttl_seconds": _health_ping_ttl(),
             "health_pings": _health_ping_snapshot(),
@@ -1191,7 +1251,7 @@ try:
 
     @app.get("/health")
     async def health() -> Response:
-        healthy = await run_in_threadpool(_cached_health_check)
+        healthy = _cached_health_check()
         return Response(content=b"", status_code=200 if healthy else 503)
 
     @app.get("/metrics", response_class=Response)

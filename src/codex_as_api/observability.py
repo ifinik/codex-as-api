@@ -195,6 +195,7 @@ class MetricsRegistry:
         requests = data["requests"]
         upstream_errors = data["upstream_errors"]
         accounts = data["accounts"]
+        ping_state = data["health_pings"]
         lines = [
             "# HELP codex_as_api_build_info Build and effective runtime configuration.",
             "# TYPE codex_as_api_build_info gauge",
@@ -212,6 +213,8 @@ class MetricsRegistry:
             f"codex_as_api_context_window_tokens {data['context_window']}",
             f"codex_as_api_auto_compact_token_limit_tokens {data['auto_compact_token_limit']}",
             f"codex_as_api_accounts_configured {len(accounts)}",
+            f"codex_as_api_accounts_total {int(ping_state.get('accounts_total') or len(accounts))}",
+            f"codex_as_api_accounts_live {int(ping_state.get('accounts_live') or 0)}",
             f"codex_as_api_accounts_available {sum(bool(account.get('available')) for account in accounts)}",
             f"codex_as_api_accounts_cooling_down {sum(bool(account.get('cooling_down')) for account in accounts)}",
         ]
@@ -286,7 +289,6 @@ class MetricsRegistry:
                 ),
             ]
         )
-        ping_state = data["health_pings"]
         last_pinged = ping_state.get("last_pinged_account")
         last_status = ping_state.get("last_status")
         last_200_age = ping_state.get("last_200_age_seconds")
@@ -356,6 +358,8 @@ class MetricsRegistry:
             "context_window": data["context_window"],
             "auto_compact_token_limit": data["auto_compact_token_limit"],
             "accounts_configured": len(data["accounts"]),
+            "accounts_total": int(data["health_pings"].get("accounts_total") or len(data["accounts"])),
+            "accounts_live": int(data["health_pings"].get("accounts_live") or 0),
             "accounts_available": sum(bool(account.get("available")) for account in data["accounts"]),
             "accounts_cooling_down": sum(bool(account.get("cooling_down")) for account in data["accounts"]),
             "accounts": data["accounts"],
@@ -397,6 +401,8 @@ class MetricsRegistry:
                     else None
                 ),
                 "ping_ttl_seconds": data["health_ping_ttl_seconds"],
+                "accounts_total": data["health_pings"].get("accounts_total"),
+                "accounts_live": data["health_pings"].get("accounts_live"),
                 "last_pinged_account": data["health_pings"].get("last_pinged_account"),
                 "last_status": data["health_pings"].get("last_status"),
                 "last_200_age_seconds": data["health_pings"].get("last_200_age_seconds"),

@@ -177,6 +177,16 @@ def _clear_inbound_api_key(monkeypatch):
     monkeypatch.delenv("CODEX_AS_API_METRICS_TOKEN", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _disable_background_health_pings(monkeypatch):
+    monkeypatch.setenv("CODEX_AS_API_HEALTH_CACHE_TTL", "0")
+    monkeypatch.setenv("CODEX_AS_API_REFRESH_ALL_INTERVAL", "0")
+    import codex_as_api.server as server_mod
+
+    server_mod._stop_background_health_pings()
+    server_mod._stop_background_refresh()
+
+
 # ---------------------------------------------------------------------------
 # GET /health
 # ---------------------------------------------------------------------------
@@ -211,6 +221,31 @@ def test_health_returns_503_without_locally_usable_auth(client, monkeypatch, tmp
     assert str(tmp_path) not in response.text
 
 
+def test_health_does_not_invoke_upstream(client, monkeypatch):
+    import codex_as_api.server as server_mod
+
+    monkeypatch.setattr(
+        server_mod,
+        "_probe_account",
+        lambda _path: pytest.fail("health must not probe ChatGPT/OAuth"),
+    )
+    monkeypatch.setattr(
+        server_mod.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: pytest.fail("health must not open upstream HTTP"),
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "token_for_request",
+        lambda *_args, **_kwargs: pytest.fail("health must not walk OAuth tokens"),
+    )
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.content == b""
+
+
 @pytest.mark.parametrize("status", [401, 405, 429, 500])
 def test_health_treats_non_200_upstream_http_as_unhealthy(client, monkeypatch, status):
     import codex_as_api.server as server_mod
@@ -227,6 +262,7 @@ def test_health_treats_non_200_upstream_http_as_unhealthy(client, monkeypatch, s
 
     monkeypatch.setattr(server_mod.urllib.request, "urlopen", http_error)
     server_mod._reset_health_cache()
+    server_mod._background_health_ping_tick()
 
     response = client.get("/health")
 
@@ -249,6 +285,7 @@ def test_health_treats_http_200_as_reachable(client, monkeypatch):
 
     monkeypatch.setattr(server_mod.urllib.request, "urlopen", lambda *_args, **_kwargs: _Ok())
     server_mod._reset_health_cache()
+    server_mod._background_health_ping_tick()
 
     response = client.get("/health")
 
@@ -283,6 +320,7 @@ def test_health_probe_uses_live_token_against_codex_responses(client, monkeypatc
 
     monkeypatch.setattr(server_mod.urllib.request, "urlopen", capture)
     server_mod._reset_health_cache()
+    server_mod._background_health_ping_tick()
 
     response = client.get("/health")
 
@@ -305,6 +343,7 @@ def test_health_returns_503_on_connectivity_failure(client, monkeypatch, failure
 
     monkeypatch.setattr(server_mod.urllib.request, "urlopen", fail)
     server_mod._reset_health_cache()
+    server_mod._background_health_ping_tick()
 
     response = client.get("/health")
 
@@ -327,6 +366,8 @@ def test_health_skips_recently_pinged_account(client, monkeypatch):
     server_mod._reset_health_cache()
 
     assert client.get("/health").status_code == 200
+    server_mod._background_health_ping_tick()
+    server_mod._background_health_ping_tick()
     assert client.get("/health").status_code == 200
     assert len(calls) == 1
 
@@ -381,26 +422,35 @@ def test_health_pings_one_account_and_rotates(
 
     test_client = client
     assert test_client.get("/health").status_code == 200
+    assert probed == []
+    server_mod._background_health_ping_tick()
     assert probed == ["account-1"]
     assert test_client.get("/health").status_code == 200
+    server_mod._background_health_ping_tick()
     assert probed == ["account-1", "account-2"]
     assert test_client.get("/health").status_code == 200
+    server_mod._background_health_ping_tick()
     assert probed == ["account-1", "account-2"]
 
     clock["mono"] += 300
     clock["wall"] += 300
-    assert test_client.get("/health").status_code == 200
+    server_mod._background_health_ping_tick()
     assert probed == ["account-1", "account-2", "account-1"]
+    assert test_client.get("/health").status_code == 200
 
     headers = _metrics_auth_headers(monkeypatch)
     metrics = test_client.get("/metrics", headers=headers)
     assert "codex_as_api_health_ping_ttl_seconds 300" in metrics.text
+    assert "codex_as_api_accounts_total 2" in metrics.text
+    assert "codex_as_api_accounts_live 2" in metrics.text
     assert 'codex_as_api_health_last_pinged_account_info{account="account-1"} 1' in metrics.text
     assert 'codex_as_api_health_ping_last_status{account="account-1"} 200' in metrics.text
     assert 'codex_as_api_health_ping_next_eligible_seconds{account="account-1"}' in metrics.text
     assert str(first) not in metrics.text
     assert str(second) not in metrics.text
     body = test_client.get("/metrics.json", headers=headers).json()
+    assert body["accounts_total"] == 2
+    assert body["accounts_live"] == 2
     assert body["health"]["last_pinged_account"] == "account-1"
     assert body["health"]["last_status"] == 200
     assert {entry["id"] for entry in body["health"]["accounts"]} == {"account-1", "account-2"}
@@ -448,6 +498,8 @@ def test_health_cached_200_keeps_service_healthy_while_later_ping_fails(
     server_mod._reset_health_cache()
 
     assert client.get("/health").status_code == 200
+    server_mod._background_health_ping_tick()
+    server_mod._background_health_ping_tick()
     assert client.get("/health").status_code == 200
     assert results == []
 
@@ -458,6 +510,7 @@ def test_metrics_exposes_operational_state_without_secrets(client, auth_json_fac
     secret_path = auth_json_factory()
     server_mod._reset_health_cache()
     assert client.get("/health").status_code == 200
+    server_mod._background_health_ping_tick()
     headers = _metrics_auth_headers(monkeypatch)
     first = client.get("/metrics", headers=headers)
     second = client.get("/metrics", headers=headers)
@@ -468,6 +521,8 @@ def test_metrics_exposes_operational_state_without_secrets(client, auth_json_fac
         "codex_as_api_build_info",
         "codex_as_api_uptime_seconds",
         "codex_as_api_accounts_configured",
+        "codex_as_api_accounts_total",
+        "codex_as_api_accounts_live 1",
         "codex_as_api_account_available",
         "codex_as_api_sticky_pins",
         "codex_as_api_http_requests_total",
@@ -493,6 +548,8 @@ def test_metrics_exposes_operational_state_without_secrets(client, auth_json_fac
     assert json_metrics.status_code == 200
     body = json_metrics.json()
     assert body["accounts_configured"] >= 1
+    assert body["accounts_total"] >= 1
+    assert body["accounts_live"] >= 1
     assert body["health"]["reachable"] is True
     assert body["health"]["last_success_at"] is not None
     assert body["health"]["last_pinged_account"] == "account-1"
@@ -590,6 +647,8 @@ class TestInboundApiKeyAuth:
         assert metrics.headers["content-type"].startswith("text/plain; version=0.0.4")
         assert "codex_as_api_inbound_auth_enabled 1" in metrics.text
         assert "codex_as_api_accounts_configured" in metrics.text
+        assert "codex_as_api_accounts_total" in metrics.text
+        assert "codex_as_api_accounts_live" in metrics.text
         assert 'account="account-1"' in metrics.text
         assert str(secret_path) not in metrics.text
         assert _TEST_API_SECRET not in metrics.text
