@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import hmac
+import html
 import json
+import logging
 import os
+import pathlib
+import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, cast
 
 from .auth import (
@@ -13,12 +24,15 @@ from .auth import (
     ChatGPTOAuthInvalidRequestError,
     ChatGPTOAuthMissingError,
     ChatGPTOAuthUpstreamError,
-    is_auth_locally_available,
+    resolve_auth_paths,
+    token_for_request,
 )
+from .auth_pool import AuthPool
 from .codex_config import load_codex_config
 from .messages import Message, MessageRole, ToolSchema
 from .model_capabilities import capability_for_model, load_model_capabilities
 from .o200k_tokenizer import count_ordinary
+from .observability import METRICS
 from .provider import ChatGPTOAuthProvider
 
 
@@ -40,22 +54,311 @@ PORT = _env_int("CODEX_AS_API_PORT", 18080)
 CODEX_CONFIG = load_codex_config()
 MODEL = _env_str("CODEX_AS_API_MODEL", CODEX_CONFIG.model or "gpt-5.5")
 AUTH_PATH = os.getenv("CODEX_AS_API_AUTH_PATH")
-DEFAULT_CONTEXT_WINDOW = 200_000
+REFRESH_ALL_INTERVAL_ENV = "CODEX_AS_API_REFRESH_ALL_INTERVAL"
+DEFAULT_REFRESH_ALL_INTERVAL = 240
+HEALTH_CACHE_TTL_ENV = "CODEX_AS_API_HEALTH_CACHE_TTL"
+HEALTH_PING_TTL_ENV = "CODEX_AS_API_HEALTH_PING_TTL"
+HEALTH_PROBE_TIMEOUT_ENV = "CODEX_AS_API_HEALTH_PROBE_TIMEOUT"
+DEFAULT_HEALTH_CACHE_TTL = 15
+DEFAULT_HEALTH_PING_TTL = 300
+DEFAULT_HEALTH_PROBE_TIMEOUT = 3
 CLAUDE_CODE_SESSION_HEADER = "x-claude-code-session-id"
 _CLAUDE_CACHE_KEY_NAMESPACE = "codex-as-api:claude-code-session:"
 _ANTHROPIC_CACHE_CONTROL_TTLS = frozenset({"5m", "1h"})
+DEFAULT_CONTEXT_WINDOW = 200_000
 
 _provider: ChatGPTOAuthProvider | None = None
+_auth_pool: AuthPool | None = None
+_refresh_thread: threading.Thread | None = None
+_refresh_stop = threading.Event()
+_health_ping_thread: threading.Thread | None = None
+_health_ping_stop = threading.Event()
+_health_cache_lock = threading.RLock()
+_health_cache_checked_at: float | None = None
+_health_cache_result = False
+_health_pings: dict[str, _HealthPing] = {}
+_health_last_pinged_key: str | None = None
+_health_rr_index = 0
+_logger = logging.getLogger("codex_as_api")
+
+
+@dataclass
+class _HealthPing:
+    account_id: str
+    ok: bool
+    status: int | None
+    pinged_at_wall: float
+    pinged_at_mono: float
+
+
+def _get_auth_pool() -> AuthPool:
+    global _auth_pool
+    if _auth_pool is None:
+        paths = resolve_auth_paths()
+        _auth_pool = AuthPool(paths)
+    return _auth_pool
 
 
 def _get_provider() -> ChatGPTOAuthProvider:
     global _provider
     if _provider is None:
+        paths = resolve_auth_paths()
+        pool = _get_auth_pool()
         _provider = ChatGPTOAuthProvider(
             model=MODEL,
             auth_json_path=AUTH_PATH,
+            auth_json_paths=[str(path) for path in paths],
+            auth_pool=pool if len(paths) > 1 else None,
         )
     return _provider
+
+
+def _start_background_refresh(interval: int) -> None:
+    global _refresh_thread
+    if interval <= 0:
+        METRICS.configure_background_refresh(enabled=False, running=False)
+        return
+    if _refresh_thread is not None:
+        METRICS.configure_background_refresh(enabled=True, running=_refresh_thread.is_alive())
+        return
+
+    pool = _get_auth_pool()
+    METRICS.configure_background_refresh(enabled=True, running=True)
+
+    def _loop() -> None:
+        while not _refresh_stop.wait(interval):
+            results = pool.refresh_all()
+            refreshed = sum(1 for _, ok, _ in results if ok)
+            METRICS.record_background_refresh(
+                succeeded=refreshed,
+                failed=len(results) - refreshed,
+            )
+            _logger.info("refreshed %d/%d accounts", refreshed, len(results))
+
+    _refresh_thread = threading.Thread(target=_loop, name="codex-as-api-refresh", daemon=True)
+    _refresh_thread.start()
+
+
+def _stop_background_refresh() -> None:
+    global _refresh_thread
+    _refresh_stop.set()
+    thread = _refresh_thread
+    _refresh_thread = None
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=2)
+    _refresh_stop.clear()
+    METRICS.configure_background_refresh(enabled=False, running=False)
+
+
+def _health_check_interval() -> int:
+    return _env_int(HEALTH_CACHE_TTL_ENV, DEFAULT_HEALTH_CACHE_TTL)
+
+
+def _start_background_health_pings(interval: int) -> None:
+    global _health_ping_thread
+    if interval <= 0:
+        return
+    if _health_ping_thread is not None:
+        return
+
+    def _loop() -> None:
+        while not _health_ping_stop.wait(interval):
+            try:
+                _background_health_ping_tick()
+            except Exception:
+                _logger.exception("background health ping failed")
+
+    _health_ping_thread = threading.Thread(target=_loop, name="codex-as-api-health-ping", daemon=True)
+    _health_ping_thread.start()
+
+
+def _stop_background_health_pings() -> None:
+    global _health_ping_thread
+    _health_ping_stop.set()
+    thread = _health_ping_thread
+    _health_ping_thread = None
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=2)
+    _health_ping_stop.clear()
+
+
+def _inbound_auth_enabled() -> bool:
+    configured = os.getenv("CODEX_AS_API_API_KEY")
+    return configured is not None and bool(configured.strip())
+
+
+def _health_ping_ttl() -> int:
+    return _env_int(HEALTH_PING_TTL_ENV, DEFAULT_HEALTH_PING_TTL)
+
+
+def _health_path_key(path: pathlib.Path) -> str:
+    return str(path.expanduser())
+
+
+def _health_ping_due(record: _HealthPing | None, *, now_mono: float, ttl: int) -> bool:
+    if record is None:
+        return True
+    if ttl <= 0:
+        return True
+    return now_mono - record.pinged_at_mono >= ttl
+
+
+def _select_due_health_path(
+    live_paths: list[pathlib.Path],
+    *,
+    now_mono: float,
+    ttl: int,
+) -> pathlib.Path | None:
+    global _health_rr_index
+    due = [
+        path
+        for path in live_paths
+        if _health_ping_due(_health_pings.get(_health_path_key(path)), now_mono=now_mono, ttl=ttl)
+    ]
+    if not due:
+        return None
+    start = _health_rr_index % len(live_paths)
+    rotated = live_paths[start:] + live_paths[:start]
+    for path in rotated:
+        if path not in due:
+            continue
+        _health_rr_index = (live_paths.index(path) + 1) % len(live_paths)
+        return path
+    return None
+
+
+def _account_liveness() -> tuple[int, int]:
+    pool = _get_auth_pool()
+    paths = pool.paths
+    available = set(pool.available_paths())
+    with _health_cache_lock:
+        pings = dict(_health_pings)
+    live = 0
+    for path in paths:
+        record = pings.get(_health_path_key(path))
+        if record is None:
+            if path in available:
+                live += 1
+        elif record.ok:
+            live += 1
+    return len(paths), live
+
+
+def _health_ping_snapshot() -> dict[str, Any]:
+    ttl = _health_ping_ttl()
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    with _health_cache_lock:
+        last = _health_pings.get(_health_last_pinged_key) if _health_last_pinged_key else None
+        records = list(_health_pings.values())
+    accounts: list[dict[str, Any]] = []
+    for record in sorted(records, key=lambda item: item.account_id):
+        age_mono = max(0.0, now_mono - record.pinged_at_mono)
+        accounts.append(
+            {
+                "id": record.account_id,
+                "last_status": record.status,
+                "last_ok": record.ok,
+                "last_ping_at": record.pinged_at_wall,
+                "last_ping_age_seconds": max(0.0, now_wall - record.pinged_at_wall),
+                "next_eligible_in_seconds": 0.0 if ttl <= 0 else max(0.0, ttl - age_mono),
+            }
+        )
+    last_200_age: float | None = None
+    success_times = [record.pinged_at_wall for record in records if record.ok]
+    if success_times:
+        last_200_age = max(0.0, now_wall - max(success_times))
+    total, live = _account_liveness()
+    return {
+        "accounts_total": total,
+        "accounts_live": live,
+        "last_pinged_account": last.account_id if last is not None else None,
+        "last_status": last.status if last is not None else None,
+        "last_ok": last.ok if last is not None else None,
+        "last_200_age_seconds": last_200_age,
+        "accounts": accounts,
+    }
+
+
+def _probe_account(path: pathlib.Path) -> tuple[bool, int | None]:
+    provider = _get_provider()
+    timeout = _env_int(HEALTH_PROBE_TIMEOUT_ENV, DEFAULT_HEALTH_PROBE_TIMEOUT)
+    started = time.monotonic()
+    status: int | None = None
+    reachable = False
+    try:
+        token = token_for_request(path)
+        headers = provider._headers(token, auth_json_path=str(path))
+        headers.pop("Content-Type", None)
+        request = urllib.request.Request(
+            f"{provider.base_url}/responses",
+            headers=headers,
+            method="HEAD",
+        )
+        with urllib.request.urlopen(request, timeout=max(1, timeout)) as response:
+            status = int(response.getcode() or 0)
+            reachable = status == 200
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        reachable = status == 200
+    except ChatGPTOAuthError:
+        reachable = False
+    except (OSError, urllib.error.URLError, TimeoutError):
+        reachable = False
+    finally:
+        METRICS.record_health_probe(
+            reachable=reachable,
+            latency_seconds=time.monotonic() - started,
+        )
+    return reachable, status
+
+
+def _record_health_ping(path: pathlib.Path, ok: bool, status: int | None) -> None:
+    global _health_last_pinged_key
+    pool = _get_auth_pool()
+    key = _health_path_key(path)
+    with _health_cache_lock:
+        _health_pings[key] = _HealthPing(
+            account_id=pool.account_id(path),
+            ok=ok,
+            status=status,
+            pinged_at_wall=time.time(),
+            pinged_at_mono=time.monotonic(),
+        )
+        _health_last_pinged_key = key
+
+
+def _background_health_ping_tick() -> None:
+    ping_ttl = _health_ping_ttl()
+    pool = _get_auth_pool()
+    live_paths = pool.available_paths()
+    if not live_paths:
+        return
+    with _health_cache_lock:
+        due_path = _select_due_health_path(
+            live_paths,
+            now_mono=time.monotonic(),
+            ttl=ping_ttl,
+        )
+    if due_path is None:
+        return
+    ok, status = _probe_account(due_path)
+    _record_health_ping(due_path, ok, status)
+
+
+def _cached_health_check() -> bool:
+    _, live = _account_liveness()
+    return live > 0
+
+
+def _reset_health_cache() -> None:
+    global _health_cache_checked_at, _health_cache_result, _health_last_pinged_key, _health_rr_index
+    with _health_cache_lock:
+        _health_cache_checked_at = None
+        _health_cache_result = False
+        _health_pings.clear()
+        _health_last_pinged_key = None
+        _health_rr_index = 0
 
 
 def _is_context_window_error(exc: BaseException | str) -> bool:
@@ -211,14 +514,131 @@ def _error_type(exc: BaseException) -> str:
 # FastAPI is an optional dependency; fail gracefully if missing.
 try:
     from fastapi import FastAPI, Request
-    from fastapi.responses import JSONResponse, StreamingResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
     from pydantic import BaseModel
+    from starlette.concurrency import run_in_threadpool
 
     app = FastAPI(
         title="codex-as-api",
         description="Local OpenAI-compatible API server backed by ChatGPT/Codex OAuth.",
         version="0.6.5",
     )
+
+    @app.on_event("startup")
+    async def _startup_background_refresh() -> None:
+        interval = _env_int(REFRESH_ALL_INTERVAL_ENV, DEFAULT_REFRESH_ALL_INTERVAL)
+        _start_background_refresh(interval)
+        _start_background_health_pings(_health_check_interval())
+
+    @app.on_event("shutdown")
+    async def _shutdown_background_refresh() -> None:
+        _stop_background_refresh()
+        _stop_background_health_pings()
+
+    # Inbound shared-secret auth (optional for API; required for metrics):
+    # CODEX_AS_API_API_KEY — shared secret for API routes and /status; empty/unset disables API auth
+    # CODEX_AS_API_METRICS_TOKEN — shared secret for /metrics and /metrics.json; empty/unset rejects
+    # CODEX_AS_API_API_KEY_HEADER — custom header name (default X-Api-Key)
+    _INBOUND_API_KEY_ENV = "CODEX_AS_API_API_KEY"
+    _INBOUND_METRICS_TOKEN_ENV = "CODEX_AS_API_METRICS_TOKEN"
+    _INBOUND_API_KEY_HEADER_ENV = "CODEX_AS_API_API_KEY_HEADER"
+    _DEFAULT_INBOUND_API_KEY_HEADER = "X-Api-Key"
+    _WWW_AUTHENTICATE_BEARER = "Bearer"
+    _WWW_AUTHENTICATE_BASIC = 'Basic realm="codex-as-api"'
+    _METRICS_PATHS = {"/metrics", "/metrics.json"}
+
+    def _configured_secret(env_name: str) -> str | None:
+        configured = os.getenv(env_name)
+        if configured is None or not configured.strip():
+            return None
+        return configured.strip()
+
+    def _basic_auth_password_matches(credentials_b64: str, secret_bytes: bytes) -> bool:
+        try:
+            decoded = base64.b64decode(credentials_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return False
+        try:
+            user_pass = decoded.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        _username, separator, password = user_pass.partition(":")
+        if not separator:
+            return False
+        return hmac.compare_digest(password.encode("utf-8"), secret_bytes)
+
+    def _request_matches_secret(request: Request, secret: str) -> bool:
+        secret_bytes = secret.encode("utf-8")
+        api_key_header = _env_str(_INBOUND_API_KEY_HEADER_ENV, _DEFAULT_INBOUND_API_KEY_HEADER)
+
+        authorization = request.headers.get("authorization")
+        if authorization is not None:
+            scheme, _, credentials = authorization.partition(" ")
+            scheme_lower = scheme.lower()
+            if scheme_lower == "bearer" and credentials and hmac.compare_digest(
+                credentials.encode("utf-8"), secret_bytes
+            ):
+                return True
+            if scheme_lower == "basic" and credentials and _basic_auth_password_matches(
+                credentials.strip(), secret_bytes
+            ):
+                return True
+
+        header_value = request.headers.get(api_key_header)
+        return header_value is not None and hmac.compare_digest(
+            header_value.encode("utf-8"),
+            secret_bytes,
+        )
+
+    def _unauthorized_response() -> JSONResponse:
+        response = JSONResponse(
+            status_code=401,
+            content={"error": {"message": "Unauthorized", "type": "authentication_error"}},
+        )
+        response.headers.append("WWW-Authenticate", _WWW_AUTHENTICATE_BEARER)
+        response.headers.append("WWW-Authenticate", _WWW_AUTHENTICATE_BASIC)
+        return response
+
+    @app.middleware("http")
+    async def _inbound_api_key_auth(request: Request, call_next):
+        if request.url.path == "/health":
+            return await call_next(request)
+
+        if request.url.path in _METRICS_PATHS:
+            metrics_secret = _configured_secret(_INBOUND_METRICS_TOKEN_ENV)
+            if metrics_secret is None or not _request_matches_secret(request, metrics_secret):
+                return _unauthorized_response()
+            return await call_next(request)
+
+        configured_secret = _configured_secret(_INBOUND_API_KEY_ENV)
+        if configured_secret is None:
+            return await call_next(request)
+        if _request_matches_secret(request, configured_secret):
+            return await call_next(request)
+        return _unauthorized_response()
+
+    def _coarse_route(path: str) -> str:
+        if path == "/health":
+            return "health"
+        if path == "/metrics" or path == "/metrics.json":
+            return "metrics"
+        if path == "/v1/chat/completions":
+            return "chat"
+        if path in {"/v1/compact", "/v1/messages/compact"}:
+            return "compact"
+        if path.startswith("/v1/messages") or path in {
+            "/v1/images/generations",
+            "/v1/inspect",
+        }:
+            return "responses"
+        return "other"
+
+    @app.middleware("http")
+    async def _request_metrics(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path not in {"/metrics", "/metrics.json"} or response.status_code != 200:
+            METRICS.record_request(_coarse_route(request.url.path), response.status_code)
+        return response
 
     @app.exception_handler(ChatGPTOAuthError)
     async def _chatgpt_oauth_error_handler(_request: Request, exc: ChatGPTOAuthError) -> JSONResponse:
@@ -295,13 +715,18 @@ try:
             role = _map_role(msg.role)
             content, content_parts = _normalize_content(role, msg.content, model=model)
             tool_calls = _parse_tool_calls(msg.tool_calls) if msg.tool_calls else ()
+            tool_call_id = msg.tool_call_id
+            name = msg.name
+            if role is MessageRole.TOOL:
+                tool_call_id = msg.tool_call_id or msg.name or "tool-call"
+                name = msg.name or msg.tool_call_id or "tool"
             result.append(
                 Message(
                     role=role,
                     content=content,
                     tool_calls=tool_calls,
-                    tool_call_id=msg.tool_call_id,
-                    name=msg.name,
+                    tool_call_id=tool_call_id,
+                    name=name,
                     content_parts=content_parts,
                 )
             )
@@ -632,17 +1057,219 @@ try:
     # Endpoints
     # ------------------------------------------------------------------
 
-    @app.get("/health")
-    async def health() -> dict[str, Any]:
+    def _pool_status_data() -> dict[str, Any]:
+        pool = _get_auth_pool()
         return {
-            "status": "ok",
-            "auth_available": is_auth_locally_available(AUTH_PATH),
+            "auth_available": pool.any_available(),
+            "auth_accounts": pool.snapshot(),
             "model": MODEL,
-            "codex_config_path": CODEX_CONFIG.config_path,
             "context_window": _context_window(),
             "auto_compact_token_limit": _auto_compact_token_limit(),
             "reasoning_effort": _configured_reasoning_effort(),
         }
+
+    def _render_status_html(data: dict[str, Any]) -> str:
+        overall = "ok" if data["auth_available"] else "degraded"
+        generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        model = html.escape(str(data["model"]))
+        reasoning = data["reasoning_effort"]
+        reasoning_display = html.escape(str(reasoning)) if reasoning is not None else "—"
+        context_window = html.escape(f"{data['context_window']:,}")
+        auth_available = "yes" if data["auth_available"] else "no"
+        status_class = "ok" if overall == "ok" else "degraded"
+
+        account_rows: list[str] = []
+        for index, account in enumerate(data["auth_accounts"]):
+            if not isinstance(account, dict):
+                continue
+            name = html.escape(str(account.get("id") or f"account-{index + 1}"))
+            available = account.get("available")
+            cooling = account.get("cooling_down")
+            if available and not cooling:
+                state = "available"
+                state_class = "ok"
+            elif cooling:
+                state = "cooling_down"
+                state_class = "warn"
+            else:
+                state = "unavailable"
+                state_class = "bad"
+            account_rows.append(
+                f'<tr><td>{name}</td><td class="{state_class}">{html.escape(state)}</td></tr>'
+            )
+        accounts_table = (
+            "<table><thead><tr><th>Account</th><th>State</th></tr></thead>"
+            f"<tbody>{''.join(account_rows)}</tbody></table>"
+            if account_rows
+            else "<p>No auth accounts configured.</p>"
+        )
+
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>codex-as-api status</title>
+<style>
+  :root {{
+    color-scheme: light dark;
+    --bg: #0f1419;
+    --card: #1a2332;
+    --text: #e7ecf3;
+    --muted: #9aa8bc;
+    --ok: #3dd68c;
+    --warn: #f5c451;
+    --bad: #ff6b6b;
+    --accent: #6cb6ff;
+  }}
+  @media (prefers-color-scheme: light) {{
+    :root {{
+      --bg: #f4f7fb;
+      --card: #ffffff;
+      --text: #1b2430;
+      --muted: #5c6b7a;
+    }}
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 1.25rem;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 1.125rem;
+    line-height: 1.5;
+    background: var(--bg);
+    color: var(--text);
+  }}
+  h1 {{
+    margin: 0 0 0.5rem;
+    font-size: 1.75rem;
+    font-weight: 700;
+  }}
+  .subtitle {{
+    margin: 0 0 1.25rem;
+    color: var(--muted);
+    font-size: 1rem;
+  }}
+  .card {{
+    background: var(--card);
+    border-radius: 12px;
+    padding: 1rem 1.25rem;
+    margin-bottom: 1rem;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.12);
+  }}
+  .status-badge {{
+    display: inline-block;
+    padding: 0.35rem 0.85rem;
+    border-radius: 999px;
+    font-weight: 700;
+    font-size: 1.25rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }}
+  .status-badge.ok {{ background: rgba(61, 214, 140, 0.18); color: var(--ok); }}
+  .status-badge.degraded {{ background: rgba(245, 196, 81, 0.18); color: var(--warn); }}
+  dl {{
+    margin: 0;
+    display: grid;
+    grid-template-columns: minmax(8rem, 40%) 1fr;
+    gap: 0.65rem 1rem;
+  }}
+  dt {{
+    margin: 0;
+    color: var(--muted);
+    font-weight: 600;
+  }}
+  dd {{ margin: 0; font-weight: 500; }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 1.05rem;
+  }}
+  th, td {{
+    padding: 0.65rem 0.25rem;
+    text-align: left;
+    border-bottom: 1px solid rgba(127, 127, 127, 0.25);
+  }}
+  th {{ color: var(--muted); font-size: 0.95rem; }}
+  td.ok {{ color: var(--ok); font-weight: 700; }}
+  td.warn {{ color: var(--warn); font-weight: 700; }}
+  td.bad {{ color: var(--bad); font-weight: 700; }}
+  footer {{
+    margin-top: 1.25rem;
+    color: var(--muted);
+    font-size: 0.95rem;
+  }}
+</style>
+</head>
+<body>
+  <h1>codex-as-api</h1>
+  <p class="subtitle">Proxy health dashboard</p>
+  <div class="card">
+    <p><span class="status-badge {status_class}">{html.escape(overall)}</span></p>
+  </div>
+  <div class="card">
+    <dl>
+      <dt>Model</dt><dd>{model}</dd>
+      <dt>Reasoning effort</dt><dd>{reasoning_display}</dd>
+      <dt>Context window</dt><dd>{context_window}</dd>
+      <dt>Auth available</dt><dd>{html.escape(auth_available)}</dd>
+    </dl>
+  </div>
+  <div class="card">
+    <h2 style="margin:0 0 0.75rem;font-size:1.25rem;">Auth accounts</h2>
+    {accounts_table}
+  </div>
+  <footer>Generated {html.escape(generated_at)}</footer>
+</body>
+</html>"""
+
+    def _metrics_kwargs() -> dict[str, Any]:
+        pool = _get_auth_pool()
+        return {
+            "model": MODEL,
+            "reasoning_effort": _configured_reasoning_effort(),
+            "context_window": _context_window(),
+            "auto_compact_token_limit": _auto_compact_token_limit(),
+            "accounts": pool.snapshot(),
+            "pin_count": pool.pin_count(),
+            "pin_ttl_seconds": pool.pin_ttl_seconds(),
+            "inbound_auth_enabled": _inbound_auth_enabled(),
+            "rate_limit_cooldown_seconds": pool.rate_limit_cooldown_seconds(),
+            "failure_cooldown_seconds": pool.failure_cooldown_seconds(),
+            "refresh_interval_seconds": _env_int(REFRESH_ALL_INTERVAL_ENV, DEFAULT_REFRESH_ALL_INTERVAL),
+            "health_cache_ttl_seconds": _health_check_interval(),
+            "health_probe_timeout_seconds": _env_int(HEALTH_PROBE_TIMEOUT_ENV, DEFAULT_HEALTH_PROBE_TIMEOUT),
+            "health_ping_ttl_seconds": _health_ping_ttl(),
+            "health_pings": _health_ping_snapshot(),
+        }
+
+    def _wants_metrics_json(request: Request) -> bool:
+        if request.url.path == "/metrics.json":
+            return True
+        accept = request.headers.get("accept", "")
+        return "application/json" in accept.lower() and "text/plain" not in accept.lower()
+
+    @app.get("/health")
+    async def health() -> Response:
+        healthy = _cached_health_check()
+        return Response(content=b"", status_code=200 if healthy else 503)
+
+    @app.get("/metrics", response_class=Response)
+    @app.get("/metrics.json", response_class=Response)
+    async def metrics(request: Request) -> Response:
+        METRICS.record_request("metrics", 200)
+        kwargs = _metrics_kwargs()
+        if _wants_metrics_json(request):
+            return JSONResponse(content=METRICS.render_json(**kwargs))
+        return Response(
+            content=METRICS.render(**kwargs),
+            media_type="text/plain; version=0.0.4",
+        )
+
+    @app.get("/status", response_class=HTMLResponse)
+    async def status_page() -> HTMLResponse:
+        data = _pool_status_data()
+        return HTMLResponse(content=_render_status_html(data), media_type="text/html; charset=utf-8")
 
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(

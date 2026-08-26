@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pathlib
 import platform
@@ -23,8 +24,10 @@ from .auth import (
     redact_text,
     refresh_after_unauthorized,
     register_token_secrets,
+    resolve_auth_paths,
     token_for_request,
 )
+from .auth_pool import AuthPool
 from .messages import AssistantResponse, Message, MessageRole, ToolCall, ToolSchema, Usage
 from .model_capabilities import (
     LITE_HEADER_NAME,
@@ -40,6 +43,7 @@ from .model_capabilities import (
     strip_image_detail_fields,
     use_responses_lite,
 )
+from .observability import METRICS
 from .protocol import (
     reasoning_from_response_items,
     response_failure_message,
@@ -75,6 +79,8 @@ def _load_codex_compatibility_version() -> str:
 
 
 CODEX_COMPATIBILITY_VERSION = _load_codex_compatibility_version()
+_REQUEST_AUTH_CONTEXT_KEY = "__codex_request_auth_context__"
+_logger = logging.getLogger("codex_as_api")
 
 
 class _ResponseChainStore:
@@ -174,11 +180,24 @@ class ChatGPTOAuthProvider:
         model: str = CHATGPT_OAUTH_DEFAULT_MODEL,
         base_url: str = CHATGPT_OAUTH_DEFAULT_BASE_URL,
         auth_json_path: str | None = None,
+        auth_json_paths: list[str] | None = None,
+        auth_pool: AuthPool | None = None,
         timeout: float | None = None,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self.auth_json_path = auth_json_path
+        if auth_json_paths is not None:
+            resolved_paths = [pathlib.Path(path) for path in auth_json_paths]
+        elif auth_json_path is not None:
+            resolved_paths = [pathlib.Path(auth_json_path)]
+        else:
+            resolved_paths = resolve_auth_paths()
+        self.auth_json_paths = [str(path) for path in resolved_paths]
+        self.auth_json_path = self.auth_json_paths[0] if self.auth_json_paths else None
+        if auth_pool is not None:
+            self._auth_pool = auth_pool
+        else:
+            self._auth_pool = AuthPool(resolved_paths) if len(resolved_paths) > 1 else None
         # ``None`` is intentional: Codex Responses can run for minutes while it
         # streams thinking/tool progress.  A client-side read timeout aborts a
         # still-healthy turn and leaves workflow state half-transitioned.
@@ -219,10 +238,10 @@ class ChatGPTOAuthProvider:
         safety_identifier: str | None = None,
         prompt_cache_options: dict[str, Any] | None = None,
         verbosity: str | None = None,
-    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], str | None, str | None]:
         """Prepare and validate one request without opening an upstream stream."""
         replay_input: list[dict[str, Any]] = []
-        payload = self._responses_payload(
+        return self._prepare_responses_request(
             messages,
             model=model,
             tools=tools,
@@ -246,7 +265,6 @@ class ChatGPTOAuthProvider:
             verbosity=verbosity,
             _history_input_target=replay_input,
         )
-        return payload, replay_input
 
     def chat(
         self,
@@ -359,11 +377,10 @@ class ChatGPTOAuthProvider:
         safety_identifier: str | None = None,
         prompt_cache_options: dict[str, Any] | None = None,
         verbosity: str | None = None,
-        _prepared_request: tuple[dict[str, Any], list[dict[str, Any]]] | None = None,
+        _prepared_request: tuple[dict[str, Any], list[dict[str, Any]], str | None, str | None] | None = None,
     ) -> Iterator[dict[str, Any]]:
         if _prepared_request is None:
-            replay_input: list[dict[str, Any]] = []
-            payload = self._responses_payload(
+            payload, replay_input, auth_path, conversation_key = self._prepare_responses_request(
                 messages,
                 model=model,
                 tools=tools,
@@ -385,15 +402,18 @@ class ChatGPTOAuthProvider:
                 safety_identifier=safety_identifier,
                 prompt_cache_options=prompt_cache_options,
                 verbosity=verbosity,
-                _history_input_target=replay_input,
             )
         else:
-            payload, replay_input = _prepared_request
+            payload, replay_input, auth_path, conversation_key = _prepared_request
         extra_headers = _responses_transport_headers(payload)
         if subagent is not None:
             extra_headers["x-openai-subagent"] = subagent
         if memgen_request is not None:
             extra_headers["x-openai-memgen-request"] = "true" if memgen_request else "false"
+        payload[_REQUEST_AUTH_CONTEXT_KEY] = {
+            "auth_path": auth_path,
+            "conversation_key": conversation_key,
+        }
         stream = self._post_sse("/responses", payload, extra_headers=extra_headers)
         final_output: list[dict[str, Any]] = []
         reasoning_parts: list[str] = []
@@ -720,6 +740,58 @@ class ChatGPTOAuthProvider:
         verbosity: str | None = None,
         _history_input_target: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        payload, _, _, _ = self._prepare_responses_request(
+            messages,
+            model=model,
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
+            reasoning_mode=reasoning_mode,
+            reasoning_context=reasoning_context,
+            stop=stop,
+            prompt_cache_key=prompt_cache_key,
+            max_tokens=max_tokens,
+            previous_response_id=previous_response_id,
+            service_tier=service_tier,
+            text=text,
+            client_metadata=client_metadata,
+            codex_metadata=codex_metadata,
+            responses_lite=responses_lite,
+            parallel_tool_calls=parallel_tool_calls,
+            safety_identifier=safety_identifier,
+            prompt_cache_options=prompt_cache_options,
+            verbosity=verbosity,
+            _history_input_target=_history_input_target,
+        )
+        return payload
+
+    def _prepare_responses_request(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str | None = None,
+        tools: Sequence[ToolSchema] | None = None,
+        tool_choice: str | dict | None = None,
+        temperature: float | None = None,
+        reasoning_effort: str | None = None,
+        reasoning_mode: str | None = None,
+        reasoning_context: str | None = None,
+        stop: Sequence[str] | None = None,
+        prompt_cache_key: str | None = None,
+        max_tokens: int | None = None,
+        previous_response_id: str | None = None,
+        service_tier: str | None = None,
+        text: dict | None = None,
+        client_metadata: dict[str, str] | None = None,
+        codex_metadata: bool | None = None,
+        responses_lite: bool | str | None = None,
+        parallel_tool_calls: bool | None = None,
+        safety_identifier: str | None = None,
+        prompt_cache_options: dict[str, Any] | None = None,
+        verbosity: str | None = None,
+        _history_input_target: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], str | None, str | None]:
         del temperature  # ChatGPT Codex backend rejects explicit temperature for this endpoint.
         del max_tokens  # ChatGPT Codex backend rejects max_output_tokens for this endpoint.
         _reject_unsupported_stop(stop)
@@ -732,6 +804,9 @@ class ChatGPTOAuthProvider:
             input_items = self._response_chains.resolve(validated_previous_response_id) + input_items
         if _history_input_target is not None:
             _history_input_target.extend(deepcopy(input_items))
+            replay_input = _history_input_target
+        else:
+            replay_input = deepcopy(input_items)
         tools_payload = [] if tools is None else [_tool_schema_to_response_dict(tool) for tool in tools]
         payload: dict[str, Any] = {
             "model": request_model,
@@ -750,11 +825,16 @@ class ChatGPTOAuthProvider:
         }
         if any(tool.get("type") == "web_search" for tool in payload["tools"]):
             payload["include"] = ["web_search_call.action.sources"]
+        conversation_key = self._conversation_key_from_request(
+            prompt_cache_key=prompt_cache_key,
+            client_metadata=client_metadata,
+        )
+        auth_path = self._select_auth_path(conversation_key)
         metadata = dict(client_metadata) if client_metadata is not None else None
         if resolve_codex_metadata_enabled(codex_metadata):
             try:
                 metadata = build_codex_client_metadata(
-                    auth_json_path=self.auth_json_path,
+                    auth_json_path=auth_path,
                     existing=metadata,
                 )
             except ValueError as exc:
@@ -769,6 +849,7 @@ class ChatGPTOAuthProvider:
                 effective_prompt_cache_key,
                 "prompt_cache_key",
             )
+            conversation_key = payload["prompt_cache_key"]
         if metadata is not None:
             payload["client_metadata"] = metadata
         _finalize_responses_payload(
@@ -784,10 +865,44 @@ class ChatGPTOAuthProvider:
             safety_identifier=safety_identifier,
             prompt_cache_options=prompt_cache_options,
         )
-        return payload
+        return payload, replay_input, auth_path, conversation_key
 
-    def _headers(self, token: Any | None = None) -> dict[str, str]:
-        token = token or token_for_request(self.auth_json_path)
+    def _conversation_key_from_request(
+        self,
+        *,
+        prompt_cache_key: str | None,
+        client_metadata: dict[str, str] | None,
+    ) -> str | None:
+        if prompt_cache_key is not None:
+            normalized = str(prompt_cache_key).strip()
+            if normalized:
+                return normalized
+        if client_metadata is not None:
+            session_id = client_metadata.get(SESSION_ID_KEY)
+            if isinstance(session_id, str) and session_id.strip():
+                return session_id.strip()
+        return None
+
+    def _select_auth_path(self, conversation_key: str | None = None) -> str | None:
+        if self._auth_pool is not None:
+            return str(self._auth_pool.pick(conversation_key))
+        return self.auth_json_path
+
+    def _refresh_payload_metadata_for_auth_path(self, payload: dict[str, Any], auth_path: str) -> None:
+        metadata = payload.get("client_metadata")
+        if not isinstance(metadata, dict):
+            return
+        try:
+            payload["client_metadata"] = build_codex_client_metadata(
+                auth_json_path=auth_path,
+                existing=metadata,
+            )
+        except ValueError:
+            return
+
+    def _headers(self, token: Any | None = None, *, auth_json_path: str | None = None) -> dict[str, str]:
+        path = auth_json_path or self.auth_json_path
+        token = token or token_for_request(path)
         register_token_secrets(token.access_token, token.refresh_token, token.id_token, token.account_id)
         headers = {
             **_codex_cli_headers(),
@@ -819,60 +934,7 @@ class ChatGPTOAuthProvider:
     def _request_sse(
         self, path: str, payload: dict[str, Any], extra_headers: dict[str, str] | None = None
     ) -> Iterator[dict[str, Any]]:
-        token_values: tuple[str | None, ...] = (None,)
-        for attempt in range(2):
-            token = token_for_request(self.auth_json_path)
-            headers = self._headers(token)
-            headers["Accept"] = "text/event-stream"
-            if extra_headers:
-                headers.update(extra_headers)
-            token_values = (token.access_token, token.refresh_token, token.id_token, token.account_id)
-            req = urllib.request.Request(
-                self.base_url + path,
-                data=json.dumps(payload).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                    with self._active_response_lock:
-                        self._active_responses.add(response)
-                    block: list[str] = []
-                    try:
-                        while True:
-                            raw_line = response.readline()
-                            if raw_line == b"":
-                                if block:
-                                    event = _decode_sse_block(block)
-                                    if event is not None:
-                                        yield event
-                                return
-                            line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
-                            if line == "":
-                                event = _decode_sse_block(block)
-                                block = []
-                                if event is not None:
-                                    yield event
-                                continue
-                            block.append(line)
-                    finally:
-                        with self._active_response_lock:
-                            self._active_responses.discard(response)
-            except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", "replace")
-                redacted = redact_text(body, *token_values)
-                if exc.code == 401 and attempt == 0:
-                    refresh_after_unauthorized(token)
-                    continue
-                raise ChatGPTOAuthUpstreamError(
-                    exc.code,
-                    f"ChatGPT OAuth request failed: HTTP {exc.code}: {redacted}",
-                ) from exc
-            except Exception as exc:  # noqa: BLE001
-                raise ChatGPTOAuthError(
-                    f"ChatGPT OAuth request failed: {redact_text(str(exc), *token_values)}"
-                ) from exc
-            return
+        yield from self._authorized_request(path, payload, extra_headers=extra_headers, stream=True)
 
     def _request_json(
         self,
@@ -880,37 +942,157 @@ class ChatGPTOAuthProvider:
         payload: dict[str, Any],
         extra_headers: dict[str, str] | None = None,
     ) -> bytes:
-        token_values: tuple[str | None, ...] = (None,)
-        for attempt in range(2):
-            token = token_for_request(self.auth_json_path)
-            headers = self._headers(token)
-            if extra_headers:
-                headers.update(extra_headers)
-            token_values = (token.access_token, token.refresh_token, token.id_token, token.account_id)
-            req = urllib.request.Request(
-                self.base_url + path,
-                data=json.dumps(payload).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                    return bytes(response.read())
-            except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", "replace")
-                redacted = redact_text(body, *token_values)
-                if exc.code == 401 and attempt == 0:
-                    refresh_after_unauthorized(token)
+        return self._authorized_request(path, payload, extra_headers=extra_headers, stream=False)
+
+    def _pop_request_auth_context(self, payload: dict[str, Any]) -> tuple[str | None, str | None]:
+        raw = payload.pop(_REQUEST_AUTH_CONTEXT_KEY, None)
+        if not isinstance(raw, dict):
+            return None, None
+        auth_path = raw.get("auth_path")
+        conversation_key = raw.get("conversation_key")
+        normalized_auth_path = auth_path if isinstance(auth_path, str) and auth_path else None
+        normalized_conversation_key = (
+            conversation_key if isinstance(conversation_key, str) and conversation_key.strip() else None
+        )
+        if normalized_conversation_key is not None:
+            normalized_conversation_key = normalized_conversation_key.strip()
+        return normalized_auth_path, normalized_conversation_key
+
+    def _authorized_request(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        extra_headers: dict[str, str] | None,
+        stream: bool,
+    ) -> Any:
+        auth_path, conversation_key = self._pop_request_auth_context(payload)
+        if conversation_key is None:
+            cache_key = payload.get("prompt_cache_key")
+            if isinstance(cache_key, str) and cache_key.strip():
+                conversation_key = cache_key.strip()
+        if auth_path is None:
+            auth_path = self._select_auth_path(conversation_key)
+        initial_auth_path = auth_path
+        tried_paths: set[pathlib.Path | str] = set()
+        last_exc: BaseException | None = None
+        while auth_path is not None:
+            tried_paths.add(auth_path)
+            token_values: tuple[str | None, ...] = (None,)
+            for attempt in range(2):
+                token = token_for_request(auth_path)
+                headers = self._headers(token, auth_json_path=auth_path)
+                if stream:
+                    headers["Accept"] = "text/event-stream"
+                if extra_headers:
+                    headers.update(extra_headers)
+                token_values = (token.access_token, token.refresh_token, token.id_token, token.account_id)
+                req = urllib.request.Request(
+                    self.base_url + path,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                try:
+                    METRICS.record_upstream_attempt()
+                    if stream:
+                        response = urllib.request.urlopen(req, timeout=self.timeout)
+                        result = self._read_sse_response(response)
+                    else:
+                        with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                            result = bytes(response.read())
+                    METRICS.record_upstream_success()
+                    if self._auth_pool is not None:
+                        self._auth_pool.mark_success(auth_path)
+                        if conversation_key is not None:
+                            self._auth_pool.repin(conversation_key, auth_path)
+                            if auth_path != initial_auth_path:
+                                METRICS.record_repin()
+                    return result
+                except urllib.error.HTTPError as exc:
+                    body = exc.read().decode("utf-8", "replace")
+                    redacted = redact_text(body, *token_values)
+                    if exc.code == 401 and attempt == 0:
+                        METRICS.record_upstream_error("unauthorized")
+                        try:
+                            refresh_after_unauthorized(token)
+                        except Exception:
+                            METRICS.record_refresh(success=False)
+                        else:
+                            METRICS.record_refresh(success=True)
+                            continue
+                    last_exc = ChatGPTOAuthUpstreamError(
+                        exc.code,
+                        f"ChatGPT OAuth request failed: HTTP {exc.code}: {redacted}",
+                    )
+                    if exc.code == 401:
+                        if attempt != 0:
+                            METRICS.record_upstream_error("unauthorized")
+                        if self._auth_pool is not None:
+                            self._auth_pool.mark_failure(auth_path, last_exc)
+                        break
+                    if exc.code in (429, 529):
+                        METRICS.record_upstream_error("rate_limited")
+                        if self._auth_pool is None:
+                            raise last_exc from exc
+                        self._auth_pool.mark_rate_limited(auth_path, last_exc)
+                        _logger.warning(
+                            "auth account rate limited status=%d",
+                            exc.code,
+                        )
+                        break
+                    METRICS.record_upstream_error("http")
+                    raise last_exc from exc
+                except Exception as exc:  # noqa: BLE001
+                    METRICS.record_upstream_error("network")
+                    last_exc = ChatGPTOAuthError(
+                        f"ChatGPT OAuth request failed: {redact_text(str(exc), *token_values)}"
+                    )
+                    raise last_exc from exc
+            if self._auth_pool is None:
+                if last_exc is not None:
+                    raise last_exc
+                break
+            failover_path = self._auth_pool.next_available(tried_paths)
+            if failover_path is None:
+                break
+            auth_path = str(failover_path)
+            METRICS.record_failover()
+            self._refresh_payload_metadata_for_auth_path(payload, auth_path)
+        if last_exc is None:
+            raise ChatGPTOAuthError("ChatGPT OAuth request failed without a response")
+        raise last_exc
+
+    def _read_sse_response(self, response: Any) -> Iterator[dict[str, Any]]:
+        with self._active_response_lock:
+            self._active_responses.add(response)
+        try:
+            block: list[str] = []
+            while True:
+                raw_line = response.readline()
+                if raw_line == b"":
+                    if block:
+                        event = _decode_sse_block(block)
+                        if event is not None:
+                            yield event
+                    return
+                line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                if line == "":
+                    event = _decode_sse_block(block)
+                    block = []
+                    if event is not None:
+                        yield event
                     continue
-                raise ChatGPTOAuthUpstreamError(
-                    exc.code,
-                    f"ChatGPT OAuth request failed: HTTP {exc.code}: {redacted}",
-                ) from exc
-            except Exception as exc:  # noqa: BLE001
-                raise ChatGPTOAuthError(
-                    f"ChatGPT OAuth request failed: {redact_text(str(exc), *token_values)}"
-                ) from exc
-        raise AssertionError("unreachable ChatGPT OAuth request retry state")
+                block.append(line)
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, ChatGPTOAuthError):
+                raise
+            raise ChatGPTOAuthError(f"ChatGPT OAuth response stream failed: {redact_text(str(exc))}") from exc
+        finally:
+            with self._active_response_lock:
+                self._active_responses.discard(response)
+            with suppress(Exception):
+                response.close()
 
 
 def _validate_non_empty_string(value: object, field: str) -> str:

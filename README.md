@@ -19,7 +19,7 @@ Use ChatGPT / Codex OAuth as a local OpenAI-compatible API server.
 - **Codex config aware** — reads `CODEX_HOME` / `~/.codex/config.toml` for model, reasoning-effort, and context-window settings
 - **Token estimate & compaction helpers** — Anthropic-compatible `/v1/messages/count_tokens` and `/v1/messages/compact`
 - **Auto auth** — reads `~/.codex/auth.json` and auto-refreshes OAuth tokens
-- **3 implementations** — Python, TypeScript (npm), and Rust — identical behavior
+- **3 implementations** — Python, TypeScript (npm), and Rust; implementation-specific features are noted below
 
 ## What it does
 
@@ -123,7 +123,7 @@ All versions bind to `127.0.0.1:18080` (localhost only) by default.
 
 ## Configuration
 
-Environment variables (Python, Rust, and TypeScript):
+Environment variables shared by Python, Rust, and TypeScript:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -136,6 +136,62 @@ Environment variables (Python, Rust, and TypeScript):
 | `CODEX_AS_API_CODEX_METADATA` | `off` | Add Codex-style per-turn `client_metadata` and related backend headers |
 | `CODEX_HOME` | `~/.codex` | Codex home directory used for `auth.json` and `config.toml` discovery |
 
+### Python multi-account and inbound authentication
+
+The multi-account auth pool and inbound API-key controls currently apply to the
+Python implementation only; TypeScript and Rust do not yet provide parity.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CODEX_AS_API_AUTH_PATHS` | unset | Comma-separated OAuth credential paths. Commas are portable, including for Windows drive paths. A single legacy `os.pathsep`-separated value is also accepted when it is unambiguous. |
+| `CODEX_AS_API_API_KEY` | unset | Optional shared secret protecting API routes and `/status`. Does not unlock `/metrics`. |
+| `CODEX_AS_API_METRICS_TOKEN` | unset | Required shared secret for `/metrics` and `/metrics.json`. Unset or empty rejects those routes with 401. Does not unlock API routes. |
+| `CODEX_AS_API_API_KEY_HEADER` | `X-Api-Key` | Configured inbound secret header name (used for both API key and metrics token). |
+| `CODEX_AS_API_PIN_TTL` | `7200` | Sliding conversation-to-account pin lifetime in seconds; `0` disables pins. |
+| `CODEX_AS_API_RATE_LIMIT_COOLDOWN` | `900` | Account cooldown after upstream HTTP 429 or 529, in seconds. |
+| `CODEX_AS_API_REFRESH_ALL_INTERVAL` | `240` | Background credential refresh interval in seconds; `0` disables it. |
+| `CODEX_AS_API_HEALTH_CACHE_TTL` | `15` | Background health-ping cycle interval in seconds; `0` disables the checker. Each cycle probes at most one due account. |
+| `CODEX_AS_API_HEALTH_PING_TTL` | `300` | In-memory per-account health ping cooldown in seconds. After a ping (success or failure), that account is not probed again until this TTL elapses. `0` makes every live account eligible every background cycle. |
+| `CODEX_AS_API_HEALTH_PROBE_TIMEOUT` | `3` | Upstream health connectivity-probe timeout in seconds. |
+
+When `CODEX_AS_API_API_KEY` is set, API clients may authenticate with
+`Authorization: Bearer <key>`, HTTP Basic authentication (the password is the
+key), or the configured API-key header. Metrics clients use the same patterns
+against `CODEX_AS_API_METRICS_TOKEN`. Keys in URL path segments are not
+accepted because URLs commonly appear in logs, history, and referrers.
+
+The pool uses `prompt_cache_key` as its sticky conversation key, falling back
+to non-empty `client_metadata.session_id` for Chat requests. Requests with
+neither identifier select a healthy account randomly without creating a pin.
+On an upstream 401, the selected credential is force-refreshed and retried
+once. If it remains unauthorized, that account enters cooldown and the same
+client request traverses every remaining healthy account, applying the same
+refresh-once rule to each, until one succeeds or the pool is exhausted.
+Upstream 429/529 responses similarly cool down the account and continue
+through all remaining healthy accounts. A successful alternate repins the
+conversation. Other HTTP errors and network errors propagate immediately
+without account switching. These pool semantics currently apply only to the
+Python implementation.
+
+`GET /health` is intentionally unauthenticated for load balancers. It never
+calls ChatGPT or OAuth: the request path only reads in-memory liveness. It
+returns HTTP 200 with an empty body when at least one account is live, otherwise
+HTTP 503 with an empty body. An account is live when its last background ping
+was HTTP 200. Before any ping has been stored for that account, a locally
+available non-cooling OAuth token counts as provisionally live so a freshly
+started process with valid `auth.json` is healthy. A later failed ping
+supersedes that provisional state. A background checker (interval
+`CODEX_AS_API_HEALTH_CACHE_TTL`, default 15s; `0` disables it) pings at most
+one due account per cycle with `HEAD {base_url}/responses` and treats only
+HTTP 200 as success. Recently pinged accounts are skipped for
+`CODEX_AS_API_HEALTH_PING_TTL` (default 300s). Detailed diagnostics are
+available from Prometheus-format
+`GET /metrics` (JSON at `GET /metrics.json` or `Accept: application/json`),
+which always requires `CODEX_AS_API_METRICS_TOKEN` and never falls back to the
+API key. Metrics use synthetic account IDs and never expose tokens or
+credential paths.
+`GET /status` remains available as the protected human-readable view.
+
 The server also reads root-level Codex CLI settings from `~/.codex/config.toml`:
 
 ```toml
@@ -147,7 +203,7 @@ model_context_window = 272000
 model_auto_compact_token_limit = 244800
 ```
 
-`CODEX_AS_API_MODEL` overrides the Codex config model. A request-level `reasoning_effort` overrides `model_reasoning_effort`; when both are omitted, known models use the Codex catalog default. The effective model, reasoning setting, and context settings are exposed from `/health`; context settings are also returned by Anthropic token-count responses.
+`CODEX_AS_API_MODEL` overrides the Codex config model. A request-level `reasoning_effort` overrides `model_reasoning_effort`; when both are omitted, known models use the Codex catalog default. The effective model, reasoning setting, and context settings are exposed from token-protected `/metrics`; context settings are also returned by Anthropic token-count responses.
 
 ### Supported Models
 
@@ -373,12 +429,37 @@ curl http://localhost:18080/v1/compact \
 
 ### `GET /health`
 
-Health check. Returns auth availability, configured model and reasoning effort, Codex config path, and context-window settings.
+Unauthenticated probe-safe health check. The request path does not call
+ChatGPT or OAuth. It returns HTTP 200 with an empty body when at least one
+account is live in memory, otherwise HTTP 503 with an empty body. Live means
+the last background ping for that account was HTTP 200; if that account has
+never been pinged, a locally available non-cooling token is treated as live
+so process start with valid `auth.json` is healthy. Background pings run on
+`CODEX_AS_API_HEALTH_CACHE_TTL` (default 15s), one due account per cycle,
+with a `CODEX_AS_API_HEALTH_PING_TTL` (default 300s) skip after each probe.
+No account, model, path, or token details are returned.
 
 ```bash
-curl http://localhost:18080/health
-# {"status":"ok","auth_available":true,"model":"gpt-5.6-sol","reasoning_effort":"high","codex_config_path":"/Users/me/.codex/config.toml","context_window":272000,"auto_compact_token_limit":244800}
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:18080/health
+# 200
 ```
+
+### `GET /metrics`
+
+Prometheus text diagnostics for service uptime and build/configuration,
+inbound-auth enabled (not the key), synthetic per-account availability and
+cooldowns, last error class/status, sticky pins, rate-limit and refresh
+intervals, coarse HTTP request counts, upstream attempts/errors,
+refresh/failover/repin activity, `accounts_total` / `accounts_live`,
+health-probe state including last success time, per-account ping cache
+(synthetic account id, last status, last ping age, next-eligible delay, last
+HTTP 200 age), and background refresh state. JSON is available at `/metrics.json` or
+by sending `Accept: application/json` to `/metrics`. It requires
+`CODEX_AS_API_METRICS_TOKEN` via Bearer, Basic, or the configured header.
+The API key does not grant metrics access, and the metrics token does not
+grant API access. Unset or empty `CODEX_AS_API_METRICS_TOKEN` returns 401.
+Credential paths, tokens,
+conversation IDs, and exception text are never exported.
 
 ## Codex-Specific Features
 
@@ -888,7 +969,7 @@ npm test
 
 - Read Codex CLI config from `CODEX_HOME` / `~/.codex/config.toml` across Python, TypeScript, and Rust.
 - Use the configured Codex backend model while preserving Anthropic client model names in `/v1/messages` responses.
-- Expose `context_window` and `auto_compact_token_limit` through `/health` and `/v1/messages/count_tokens`.
+- Expose `context_window` and `auto_compact_token_limit` through `/metrics` and `/v1/messages/count_tokens`.
 - Add Anthropic-compatible `/v1/messages/count_tokens` and `/v1/messages/compact`.
 - Map context-window failures to Anthropic-style `400 invalid_request_error` responses and stream error events.
 
